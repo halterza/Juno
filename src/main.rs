@@ -25,6 +25,8 @@ const HIGH_LIMIT: f64 = 10.0;
 const ZERO_BELOW: f64 = 7.0;
 const TARGET: f64 = 6.0;
 const FORECAST_TARGET: f64 = 8.0;
+// Basal insulin (Intermediate / Long / UltraLong) acts as a flat background level, so by default
+// it is NOT subtracted from the correction dose and NOT used in the forecast. Set to true to count it.
 const BASAL_COUNTS_IN_CALC: bool = false;
 const INPUT_WINDOW_MIN: i64 = 120;
 const ADD_DOSE_WINDOW_MIN: i64 = 12 * 60;
@@ -40,7 +42,17 @@ const HISTORY_FULL: u32 = 2016;
 const HISTORY_LIGHT: u32 = 36;
 const HISTORY_KEEP_MS: i64 = 7 * 24 * 3600 * 1000;
 const FULL_RELOAD_SECS: u64 = 1800;
+// UI font taken from C:\Windows\Fonts. "segoeui.ttf" = regular (noticeably heavier than egui's
+// default light font); use "seguisb.ttf" for semibold if you want it even bolder.
 const FONT_FILE: &str = "segoeui.ttf";
+
+const VERSION: &str = "0.2";
+const CARB_G_PER_XE: f64 = 12.0; // 1 XE (bread unit) = 12 g of carbs
+const CARB_ACTIVE_MIN: f64 = 240.0; // carbs count in the calculation (and fade) over this time
+const MAX_CARBS: f64 = 500.0;
+const CARB_ONSET_MIN: f64 = 15.0; // carbs start raising glucose
+const CARB_PEAK_MIN: f64 = 60.0; // strongest absorption
+const DOUBLE_DOSE_MIN: i64 = 30; // warn if another dose > 1 U was logged this close
 
 #[derive(Serialize, Deserialize, Clone)]
 struct CalPair {
@@ -81,6 +93,8 @@ impl InsulinKind {
         }
     }
 
+    // Approximate time-action values in minutes (CDC, MSD Manual, Diabetes Metab J tables).
+    // Real values differ between brands and people.
     fn onset_min(self) -> f64 {
         match self {
             InsulinKind::UltraRapid => 5.0,
@@ -113,6 +127,7 @@ impl InsulinKind {
         }
     }
 
+    // Whether doses of this type are used in the correction dose and the forecast.
     fn counts(self) -> bool {
         BASAL_COUNTS_IN_CALC
             || matches!(
@@ -133,29 +148,39 @@ impl InsulinKind {
             fmt_span(self.duration_min() as i64)
         )
     }
-    
+
+    // Share (0..1) of the insulin's total glucose-lowering effect delivered t minutes after injection.
     fn effect_fraction(self, t: f64) -> f64 {
-        let o = self.onset_min();
-        let d = self.duration_min();
-        if t <= o {
-            return 0.0;
-        }
-        if t >= d {
-            return 1.0;
-        }
-        match self.peak_min() {
-            None => (t - o) / (d - o),
-            Some(p) => {
-                let a = 2.0 / (d - o);
-                if t <= p {
-                    a * (t - o).powi(2) / (2.0 * (p - o))
-                } else {
-                    let fp = a * (p - o) / 2.0;
-                    fp + a * ((d - p).powi(2) - (d - t).powi(2)) / (2.0 * (d - p))
-                }
+        effect_curve(t, self.onset_min(), self.peak_min(), self.duration_min())
+    }
+}
+
+// Cumulative share (0..1) of an effect that starts at `o`, is strongest at `peak` and ends at `d`
+// (triangular activity curve; flat between `o` and `d` when there is no peak).
+fn effect_curve(t: f64, o: f64, peak: Option<f64>, d: f64) -> f64 {
+    if t <= o {
+        return 0.0;
+    }
+    if t >= d {
+        return 1.0;
+    }
+    match peak {
+        None => (t - o) / (d - o),
+        Some(p) => {
+            let a = 2.0 / (d - o);
+            if t <= p {
+                a * (t - o).powi(2) / (2.0 * (p - o))
+            } else {
+                let fp = a * (p - o) / 2.0;
+                fp + a * ((d - p).powi(2) - (d - t).powi(2)) / (2.0 * (d - p))
             }
         }
     }
+}
+
+// Share (0..1) of the eaten carbs absorbed t minutes after the meal.
+fn carb_absorbed(t: f64) -> f64 {
+    effect_curve(t, CARB_ONSET_MIN, Some(CARB_PEAK_MIN), CARB_ACTIVE_MIN)
 }
 
 fn fmt_span(min: i64) -> String {
@@ -178,6 +203,13 @@ struct InsulinEntry {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
+struct CarbEntry {
+    id: u64,
+    ts: i64,
+    grams: f64,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
 struct Settings {
     url: String,
     isf: f64,
@@ -191,6 +223,10 @@ struct Settings {
     insulin_log: Vec<InsulinEntry>,
     #[serde(default)]
     dark: bool,
+    #[serde(default)]
+    xe_ratio: f64,
+    #[serde(default)]
+    carb_log: Vec<CarbEntry>,
 }
 
 fn default_true() -> bool {
@@ -207,6 +243,8 @@ impl Default for Settings {
             cal: Vec::new(),
             insulin_log: Vec::new(),
             dark: false,
+            xe_ratio: 0.0,
+            carb_log: Vec::new(),
         }
     }
 }
@@ -284,6 +322,7 @@ fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+// 3x5 pixel digits for the tray icon: (width in columns, rows as bit masks)
 fn tray_glyph(c: char) -> (usize, [u8; 5]) {
     match c {
         '0' => (3, [0b111, 0b101, 0b101, 0b101, 0b111]),
@@ -302,6 +341,7 @@ fn tray_glyph(c: char) -> (usize, [u8; 5]) {
     }
 }
 
+// Rounded colored square with white digits, e.g. "7.7"
 fn make_tray_icon(text: &str, bg: Color32) -> Option<Icon> {
     const S: usize = 32;
     let glyphs: Vec<(usize, [u8; 5])> = text.chars().map(tray_glyph).collect();
@@ -357,11 +397,13 @@ fn make_tray_icon(text: &str, bg: Color32) -> Option<Icon> {
     Icon::from_rgba(rgba, S as u32, S as u32).ok()
 }
 
-
+// State shared between the UI, the tray thread and the background poller.
+// The tray runs on its own thread, so it keeps updating even when the window is minimized
+// (egui does not call `update` for a minimized window).
 struct Shared {
     url: String,
-    raw: Option<(f64, &'static str, i64)>, 
-    offset: f64,                           
+    raw: Option<(f64, &'static str, i64)>, // sensor mmol/L, trend arrow, timestamp ms
+    offset: f64,                           // applied meter calibration offset
     last_update: Instant,
     quit: bool,
 }
@@ -400,6 +442,7 @@ fn tray_state(shared: &SharedRef) -> (String, Color32, String) {
     }
 }
 
+// The tray icon's hidden window lives on this thread, so its messages must be pumped here.
 fn pump_messages() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
@@ -449,6 +492,8 @@ fn spawn_tray_thread(shared: SharedRef) -> Option<std::thread::JoinHandle<()>> {
         .ok()
 }
 
+// Fetches the latest reading in the background when the UI has not refreshed it recently
+// (for example while the window is minimized).
 fn spawn_poller(shared: SharedRef) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(5));
@@ -573,7 +618,7 @@ fn active_iob(doses: &[Dose]) -> f64 {
         .filter(|d| d.kind.counts())
         .map(|d| {
             let mins = (now - d.time).num_seconds() as f64 / 60.0;
-            let remaining = (1.0 - mins / d.kind.duration_min()).clamp(0.0, 1.0);
+            let remaining = (1.0 - d.kind.effect_fraction(mins)).clamp(0.0, 1.0);
             d.units * remaining
         })
         .sum()
@@ -586,7 +631,15 @@ enum Forecast {
     Never,
 }
 
-fn forecast_below(bg: f64, isf: f64, doses: &[Dose]) -> Option<Forecast> {
+// Predicts when glucose falls below FORECAST_TARGET: the remaining action of counted insulin lowers
+// it, the carbs still being absorbed raise it (1 XE raises glucose by xe_ratio * isf).
+fn forecast_below(
+    bg: f64,
+    isf: f64,
+    xe_ratio: f64,
+    doses: &[Dose],
+    carbs: &[Carb],
+) -> Option<Forecast> {
     if isf <= 0.0 {
         return None;
     }
@@ -606,18 +659,37 @@ fn forecast_below(bg: f64, isf: f64, doses: &[Dose]) -> Option<Forecast> {
     if active.is_empty() {
         return Some(Forecast::NoInsulin);
     }
-    let horizon = active
+    // (total glucose rise of the meal in mmol/L, minutes since the meal)
+    let food: Vec<(f64, f64)> = carbs
+        .iter()
+        .map(|c| {
+            let age = ((now - c.time).num_seconds() as f64 / 60.0).max(0.0);
+            (c.grams / CARB_G_PER_XE * xe_ratio * isf, age)
+        })
+        .filter(|(_, age)| *age < CARB_ACTIVE_MIN)
+        .collect();
+
+    let insulin_end = active
         .iter()
         .map(|(_, k, age)| k.duration_min() - age)
-        .fold(0.0, f64::max)
-        .ceil() as i64;
+        .fold(0.0, f64::max);
+    let food_end = food
+        .iter()
+        .map(|(_, age)| CARB_ACTIVE_MIN - age)
+        .fold(0.0, f64::max);
+    let horizon = insulin_end.max(food_end).ceil() as i64;
+
     for m in 1..=horizon {
         let t = m as f64;
         let drop: f64 = active
             .iter()
             .map(|(u, k, age)| u * isf * (k.effect_fraction(age + t) - k.effect_fraction(*age)))
             .sum();
-        if bg - drop < FORECAST_TARGET {
+        let rise: f64 = food
+            .iter()
+            .map(|(r, age)| r * (carb_absorbed(age + t) - carb_absorbed(*age)))
+            .sum();
+        if bg - drop + rise < FORECAST_TARGET {
             return Some(Forecast::In(m));
         }
     }
@@ -627,24 +699,103 @@ fn forecast_below(bg: f64, isf: f64, doses: &[Dose]) -> Option<Forecast> {
 struct CalcResult {
     correction: f64,
     iob: f64,
+    carb_dose: f64,
     dose: f64,
+    low: bool,
 }
 
-fn calculate(bg: f64, isf: f64, iob: f64) -> CalcResult {
-    if bg < ZERO_BELOW || isf <= 0.0 {
+#[derive(Clone)]
+struct Carb {
+    time: DateTime<Local>,
+    grams: f64,
+    log_id: Option<u64>,
+}
+
+// Insulin needed for the carbs that are still "active". Carbs fade over CARB_ACTIVE_MIN just like
+// insulin fades over its action time, so a meal that was already covered by an injection is not
+// suggested again, and carbs that were already absorbed are visible in the glucose value itself.
+fn carb_insulin(carbs: &[Carb], xe_ratio: f64) -> f64 {
+    let now = Local::now();
+    carbs
+        .iter()
+        .map(|c| {
+            let mins = (now - c.time).num_seconds() as f64 / 60.0;
+            let remaining = (1.0 - carb_absorbed(mins)).clamp(0.0, 1.0);
+            c.grams / CARB_G_PER_XE * xe_ratio * remaining
+        })
+        .sum()
+}
+
+fn calculate(bg: f64, isf: f64, iob: f64, carb_dose: f64) -> CalcResult {
+    let low = bg < LOW_LIMIT;
+    if isf <= 0.0 {
         return CalcResult {
             correction: 0.0,
             iob,
+            carb_dose,
             dose: 0.0,
+            low,
         };
     }
-    let correction = (bg - TARGET) / isf;
-    let dose = (correction - iob).max(0.0);
+    let correction = if bg >= ZERO_BELOW {
+        (bg - TARGET) / isf
+    } else {
+        0.0
+    };
+    let need = (carb_dose + correction - iob).max(0.0);
     CalcResult {
         correction,
         iob,
-        dose: (dose * 2.0).round() / 2.0,
+        carb_dose,
+        dose: if low { 0.0 } else { (need * 2.0).round() / 2.0 },
+        low,
     }
+}
+
+fn parse_units(text: &str) -> Result<f64, String> {
+    let units: f64 = text.trim().replace(',', ".").parse().unwrap_or(0.0);
+    if !(units > 0.0 && units <= MAX_UNITS) {
+        return Err(format!(
+            "Enter units: a number greater than 0, at most {:.0}",
+            MAX_UNITS
+        ));
+    }
+    Ok(units)
+}
+
+fn parse_grams(text: &str) -> Result<f64, String> {
+    let grams: f64 = text.trim().replace(',', ".").parse().unwrap_or(0.0);
+    if !(grams > 0.0 && grams <= MAX_CARBS) {
+        return Err(format!(
+            "Enter carbs in grams: a number greater than 0, at most {:.0}",
+            MAX_CARBS
+        ));
+    }
+    Ok(grams)
+}
+
+// An insulin / carbs entry waiting for the user's confirmation.
+enum Pending {
+    InsulinLog {
+        units: f64,
+        kind: InsulinKind,
+        time: DateTime<Local>,
+        to_calc: bool,
+    },
+    InsulinManual {
+        units: f64,
+        kind: InsulinKind,
+        time: DateTime<Local>,
+    },
+    CarbLog {
+        grams: f64,
+        time: DateTime<Local>,
+        to_calc: bool,
+    },
+    CarbManual {
+        grams: f64,
+        time: DateTime<Local>,
+    },
 }
 
 fn parse_time_within(text: &str, max_min: i64) -> Result<DateTime<Local>, String> {
@@ -813,6 +964,13 @@ enum CalcTab {
 enum ReportTab {
     Sugar,
     Insulin,
+    Carbs,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum AddTab {
+    Insulin,
+    Food,
 }
 
 struct App {
@@ -851,6 +1009,20 @@ struct App {
     add_to_calc: bool,
     add_kind: InsulinKind,
     calc_kind: InsulinKind,
+    carbs: Vec<Carb>,
+    add_tab: AddTab,
+    food_time_input: String,
+    food_grams_input: String,
+    food_to_calc: bool,
+    food_error: String,
+    food_msg: String,
+    carb_time_input: String,
+    carb_grams_input: String,
+    carb_error: String,
+    show_carb_picker: bool,
+    carb_picker_sel: HashSet<u64>,
+    pending: Option<Pending>,
+    xe_input: String,
     add_error: String,
     add_msg: String,
 
@@ -890,6 +1062,19 @@ impl App {
             })
             .collect();
 
+        let carbs: Vec<Carb> = settings
+            .carb_log
+            .iter()
+            .filter(|e| ((now_ts - e.ts) as f64) / 60.0 < CARB_ACTIVE_MIN)
+            .filter_map(|e| {
+                Local.timestamp_opt(e.ts, 0).single().map(|t| Carb {
+                    time: t,
+                    grams: e.grams,
+                    log_id: Some(e.id),
+                })
+            })
+            .collect();
+
         let shared: SharedRef = Arc::new(Mutex::new(Shared {
             url: settings.url.clone(),
             raw: None,
@@ -907,6 +1092,11 @@ impl App {
             url_input: settings.url.clone(),
             isf_input: if settings.isf > 0.0 {
                 settings.isf.to_string()
+            } else {
+                String::new()
+            },
+            xe_input: if settings.xe_ratio > 0.0 {
+                settings.xe_ratio.to_string()
             } else {
                 String::new()
             },
@@ -939,6 +1129,19 @@ impl App {
             add_to_calc: true,
             add_kind: InsulinKind::Rapid,
             calc_kind: InsulinKind::Rapid,
+            carbs,
+            add_tab: AddTab::Insulin,
+            food_time_input: String::new(),
+            food_grams_input: String::new(),
+            food_to_calc: true,
+            food_error: String::new(),
+            food_msg: String::new(),
+            carb_time_input: String::new(),
+            carb_grams_input: String::new(),
+            carb_error: String::new(),
+            show_carb_picker: false,
+            carb_picker_sel: HashSet::new(),
+            pending: None,
             add_error: String::new(),
             add_msg: String::new(),
             show_cal: false,
@@ -1022,7 +1225,12 @@ impl App {
 
     fn current_calc(&self) -> Option<CalcResult> {
         let bg = self.current_bg()?;
-        Some(calculate(bg, self.settings.isf, active_iob(&self.doses)))
+        Some(calculate(
+            bg,
+            self.settings.isf,
+            active_iob(&self.doses),
+            carb_insulin(&self.carbs, self.settings.xe_ratio),
+        ))
     }
 
     fn report_stats(&self, hours: u32) -> Option<Stats> {
@@ -1070,20 +1278,93 @@ impl App {
         self.show_picker = false;
     }
 
-    fn try_add_dose(&mut self) -> Result<String, String> {
-        let units: f64 = self
-            .add_units_input
-            .trim()
-            .replace(',', ".")
-            .parse()
-            .unwrap_or(0.0);
-        if !(units > 0.0 && units <= MAX_UNITS) {
-            return Err(format!(
-                "Enter units: a number greater than 0, at most {:.0}",
-                MAX_UNITS
-            ));
+    // Largest bolus dose (> 1 U) logged within DOUBLE_DOSE_MIN minutes of `around`.
+    fn recent_bolus(
+        &self,
+        around: DateTime<Local>,
+    ) -> Option<(f64, InsulinKind, DateTime<Local>)> {
+        let mut best: Option<(f64, InsulinKind, DateTime<Local>)> = None;
+        let mut consider = |units: f64, kind: InsulinKind, time: DateTime<Local>| {
+            if units > 1.0
+                && kind.counts()
+                && (around - time).num_minutes().abs() <= DOUBLE_DOSE_MIN
+                && best.map_or(true, |b| units > b.0)
+            {
+                best = Some((units, kind, time));
+            }
+        };
+        for e in &self.settings.insulin_log {
+            if let Some(t) = Local.timestamp_opt(e.ts, 0).single() {
+                consider(e.units, e.kind, t);
+            }
         }
-        let dt = parse_time_within(&self.add_time_input, ADD_DOSE_WINDOW_MIN)?;
+        for d in &self.doses {
+            consider(d.units, d.kind, d.time);
+        }
+        best
+    }
+
+    fn apply_carb_picker(&mut self) {
+        self.carbs.retain(|c| c.log_id.is_none());
+        for e in &self.settings.carb_log {
+            if self.carb_picker_sel.contains(&e.id) {
+                if let Some(t) = Local.timestamp_opt(e.ts, 0).single() {
+                    self.carbs.push(Carb {
+                        time: t,
+                        grams: e.grams,
+                        log_id: Some(e.id),
+                    });
+                }
+            }
+        }
+        self.carbs.sort_by_key(|c| c.time);
+        self.show_carb_picker = false;
+    }
+
+    fn open_add(&mut self, tab: AddTab) {
+        self.screen = Screen::AddDose;
+        self.add_tab = tab;
+        self.show_calc = false;
+        self.show_picker = false;
+        self.show_cal = false;
+        self.show_carb_picker = false;
+        let now = Local::now().format("%H:%M").to_string();
+        self.add_time_input = now.clone();
+        self.food_time_input = now;
+        self.add_error.clear();
+        self.add_msg.clear();
+        self.food_error.clear();
+        self.food_msg.clear();
+    }
+
+    fn prepare_insulin_log(&self) -> Result<Pending, String> {
+        let units = parse_units(&self.add_units_input)?;
+        let time = parse_time_within(&self.add_time_input, ADD_DOSE_WINDOW_MIN)?;
+        Ok(Pending::InsulinLog {
+            units,
+            kind: self.add_kind,
+            time,
+            to_calc: self.add_to_calc,
+        })
+    }
+
+    fn prepare_carb_log(&self) -> Result<Pending, String> {
+        let grams = parse_grams(&self.food_grams_input)?;
+        let time = parse_time_within(&self.food_time_input, ADD_DOSE_WINDOW_MIN)?;
+        Ok(Pending::CarbLog {
+            grams,
+            time,
+            to_calc: self.food_to_calc,
+        })
+    }
+
+    fn commit_insulin_log(
+        &mut self,
+        units: f64,
+        kind: InsulinKind,
+        dt: DateTime<Local>,
+        to_calc: bool,
+    ) -> String {
         let id = self
             .settings
             .insulin_log
@@ -1096,28 +1377,206 @@ impl App {
             id,
             ts: dt.timestamp(),
             units,
-            kind: self.add_kind,
+            kind,
         });
         self.settings.insulin_log.sort_by_key(|e| e.ts);
         save_settings(&self.settings);
 
         let age_min = (Local::now() - dt).num_seconds() as f64 / 60.0;
-        if self.add_to_calc && age_min < self.add_kind.duration_min() {
+        if to_calc && age_min < kind.duration_min() {
             self.doses.push(Dose {
                 time: dt,
                 units,
                 log_id: Some(id),
-                kind: self.add_kind,
+                kind,
             });
             self.doses.sort_by_key(|d| d.time);
         }
         self.add_units_input.clear();
-        Ok(format!(
+        format!(
             "Added: {} — {:.1} U ({})",
             dt.format("%m.%d %H:%M"),
             units,
-            self.add_kind.label()
-        ))
+            kind.label()
+        )
+    }
+
+    fn commit_carb_log(&mut self, grams: f64, dt: DateTime<Local>, to_calc: bool) -> String {
+        let id = self
+            .settings
+            .carb_log
+            .iter()
+            .map(|e| e.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        self.settings.carb_log.push(CarbEntry {
+            id,
+            ts: dt.timestamp(),
+            grams,
+        });
+        self.settings.carb_log.sort_by_key(|e| e.ts);
+        save_settings(&self.settings);
+
+        let age_min = (Local::now() - dt).num_seconds() as f64 / 60.0;
+        if to_calc && age_min < CARB_ACTIVE_MIN {
+            self.carbs.push(Carb {
+                time: dt,
+                grams,
+                log_id: Some(id),
+            });
+            self.carbs.sort_by_key(|c| c.time);
+        }
+        format!(
+            "Added: {} — {:.0} g carbs (≈{:.1} XE)",
+            dt.format("%m.%d %H:%M"),
+            grams,
+            grams / CARB_G_PER_XE
+        )
+    }
+
+    fn commit_pending(&mut self, p: Pending) {
+        match p {
+            Pending::InsulinLog {
+                units,
+                kind,
+                time,
+                to_calc,
+            } => {
+                let m = self.commit_insulin_log(units, kind, time, to_calc);
+                self.add_msg = m;
+                self.add_error.clear();
+            }
+            Pending::InsulinManual { units, kind, time } => {
+                self.doses.push(Dose {
+                    time,
+                    units,
+                    log_id: None,
+                    kind,
+                });
+                self.doses.sort_by_key(|d| d.time);
+                self.units_input.clear();
+                self.dose_error.clear();
+            }
+            Pending::CarbLog {
+                grams,
+                time,
+                to_calc,
+            } => {
+                let m = self.commit_carb_log(grams, time, to_calc);
+                self.food_grams_input.clear();
+                self.food_msg = m;
+                self.food_error.clear();
+            }
+            Pending::CarbManual { grams, time } => {
+                self.commit_carb_log(grams, time, true);
+                self.carb_grams_input.clear();
+                self.carb_error.clear();
+            }
+        }
+    }
+
+    fn confirm_ui(&mut self, ctx: &egui::Context) {
+        let Some(p) = &self.pending else {
+            return;
+        };
+        let text = match p {
+            Pending::InsulinLog {
+                units, kind, time, ..
+            }
+            | Pending::InsulinManual { units, kind, time } => format!(
+                "Add insulin: {:.1} U {} at {}?",
+                units,
+                kind.label(),
+                time.format("%m.%d %H:%M")
+            ),
+            Pending::CarbLog { grams, time, .. } | Pending::CarbManual { grams, time } => {
+                format!(
+                    "Add carbs: {:.0} g (≈{:.1} XE) at {}?",
+                    grams,
+                    grams / CARB_G_PER_XE,
+                    time.format("%m.%d %H:%M")
+                )
+            }
+        };
+
+        let warn: Option<String> = match p {
+            Pending::InsulinLog { kind, time, .. } | Pending::InsulinManual { kind, time, .. } => {
+                if kind.counts() {
+                    self.recent_bolus(*time).map(|(u, k, t)| {
+                        format!(
+                            "⚠ {:.1} U {} was already logged at {} ({} min {}). Possible double dose.",
+                            u,
+                            k.label(),
+                            t.format("%H:%M"),
+                            (*time - t).num_minutes().abs(),
+                            if t <= *time { "earlier" } else { "later" }
+                        )
+                    })
+                } else {
+                    None
+                }
+            }
+            Pending::CarbLog { time, .. } | Pending::CarbManual { time, .. } => {
+                self.recent_bolus(*time).map(|(u, k, t)| {
+                    format!(
+                        "⚠ {:.1} U {} was logged at {}. It may already cover these carbs — make sure that dose is included in the calculation.",
+                        u,
+                        k.label(),
+                        t.format("%H:%M")
+                    )
+                })
+            }
+        };
+
+        let mut confirmed = false;
+        let mut cancelled = false;
+        egui::Window::new(RichText::new("Confirm").color(ORANGE))
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(RichText::new(text.clone()).size(17.0));
+                if let Some(w) = &warn {
+                    ui.add_space(6.0);
+                    ui.colored_label(Color32::RED, w.as_str());
+                }
+                let ok_label = if warn.is_some() { "Add anyway" } else { "Confirm" };
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add(Self::orange_button(ok_label)).clicked() {
+                        confirmed = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancelled = true;
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(if warn.is_some() {
+                        "Esc — cancel"
+                    } else {
+                        "Enter — confirm, Esc — cancel"
+                    })
+                        .small()
+                        .color(Color32::GRAY),
+                );
+            });
+
+        let (enter, esc) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if confirmed || (enter && warn.is_none()) {
+            if let Some(p) = self.pending.take() {
+                self.commit_pending(p);
+            }
+        } else if cancelled || esc {
+            self.pending = None;
+        }
     }
 
     fn disclaimer_ui(&mut self, ui: &mut egui::Ui) {
@@ -1174,15 +1633,26 @@ impl App {
                 .hint_text("e.g. 2.5")
                 .desired_width(f32::INFINITY),
         );
+        ui.add_space(12.0);
+
+        ui.label("Insulin per 1 XE (12 g of carbs), U:");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.xe_input)
+                .hint_text("e.g. 1.5")
+                .desired_width(f32::INFINITY),
+        );
         ui.add_space(16.0);
 
         if ui.add(Self::orange_button(button)).clicked() {
             let isf: f64 = self.isf_input.trim().replace(',', ".").parse().unwrap_or(0.0);
+            let xe: f64 = self.xe_input.trim().replace(',', ".").parse().unwrap_or(0.0);
             let new_url = self.url_input.trim().to_string();
             if new_url.is_empty() {
                 self.setup_error = "Enter the Nightscout URL".into();
             } else if isf <= 0.0 {
                 self.setup_error = "Enter insulin sensitivity — a number greater than 0".into();
+            } else if xe <= 0.0 {
+                self.setup_error = "Enter insulin per 1 XE — a number greater than 0".into();
             } else {
                 if new_url != self.settings.url {
                     self.reading = None;
@@ -1192,6 +1662,7 @@ impl App {
                 }
                 self.settings.url = new_url;
                 self.settings.isf = isf;
+                self.settings.xe_ratio = xe;
                 save_settings(&self.settings);
                 self.setup_error.clear();
                 self.fetch_error.clear();
@@ -1232,12 +1703,17 @@ impl App {
                         Screen::Address => {
                             self.url_input = self.settings.url.clone();
                             self.isf_input = self.settings.isf.to_string();
+                            self.xe_input = self.settings.xe_ratio.to_string();
                             self.setup_error.clear();
                         }
                         Screen::AddDose => {
-                            self.add_time_input = Local::now().format("%H:%M").to_string();
+                            let now = Local::now().format("%H:%M").to_string();
+                            self.add_time_input = now.clone();
+                            self.food_time_input = now;
                             self.add_error.clear();
                             self.add_msg.clear();
+                            self.food_error.clear();
+                            self.food_msg.clear();
                         }
                         _ => {}
                     }
@@ -1337,6 +1813,24 @@ impl App {
                 ))
                 .color(Color32::GRAY),
             );
+            if !self.carbs.is_empty() {
+                let g: f64 = self.carbs.iter().map(|c| c.grams).sum();
+                ui.label(
+                    RichText::new(format!(
+                        "Carbs counted: {:.0} g (≈{:.1} XE) → {:.1} U",
+                        g,
+                        g / CARB_G_PER_XE,
+                        c.carb_dose
+                    ))
+                    .color(Color32::GRAY),
+                );
+            }
+            if c.low {
+                ui.colored_label(
+                    Color32::RED,
+                    "Glucose is low — do not inject; treat the low first.",
+                );
+            }
             ui.add_space(10.0);
         }
 
@@ -1346,6 +1840,9 @@ impl App {
                 self.show_picker = false;
                 self.dose_error.clear();
                 self.time_input = Local::now().format("%H:%M").to_string();
+                self.carb_time_input = Local::now().format("%H:%M").to_string();
+                self.carb_error.clear();
+                self.show_carb_picker = false;
             }
             if ui.add(Self::orange_button("Calibration")).clicked() {
                 self.show_cal = true;
@@ -1355,12 +1852,18 @@ impl App {
         });
 
         ui.add_space(10.0);
-        if ui.button("Refresh").clicked() {
+        if ui.button("Refresh  (Ctrl+R)").clicked() {
             self.start_fetch(ctx, true);
         }
 
         if let Some(bg) = self.current_bg() {
-            if let Some(f) = forecast_below(bg, self.settings.isf, &self.doses) {
+            if let Some(f) = forecast_below(
+                bg,
+                self.settings.isf,
+                self.settings.xe_ratio,
+                &self.doses,
+                &self.carbs,
+            ) {
                 ui.add_space(12.0);
                 let headline = match f {
                     Forecast::Already => {
@@ -1370,7 +1873,7 @@ impl App {
                         "No active insulin counted — nothing is lowering glucose".to_string()
                     }
                     Forecast::Never => format!(
-                        "Active insulin will not bring glucose below {:.0} mmol/L",
+                        "Counted insulin and carbs will not bring glucose below {:.0} mmol/L",
                         FORECAST_TARGET
                     ),
                     Forecast::In(m) => format!(
@@ -1384,7 +1887,7 @@ impl App {
                 ui.label(RichText::new(headline).size(16.0));
                 ui.label(
                     RichText::new(
-                        "Rough estimate from the doses counted above; food and activity are not taken into account.",
+                        "Rough estimate from the insulin and carbs counted above; physical activity and other factors are not taken into account.",
                     )
                     .small()
                     .color(Color32::GRAY),
@@ -1408,8 +1911,143 @@ impl App {
                 .color(ORANGE)
                 .strong(),
         );
-        ui.add_space(12.0);
+        ui.add_space(8.0);
 
+        let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+        let before = self.add_tab;
+        tab_row(
+            ui,
+            &mut self.add_tab,
+            &[(AddTab::Insulin, "Insulin"), (AddTab::Food, "Food")],
+            w,
+        );
+        if self.add_tab != before {
+            let now = Local::now().format("%H:%M").to_string();
+            self.add_time_input = now.clone();
+            self.food_time_input = now;
+            self.add_error.clear();
+            self.add_msg.clear();
+            self.food_error.clear();
+            self.food_msg.clear();
+        }
+        ui.add_space(10.0);
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                match self.add_tab {
+                    AddTab::Insulin => self.add_insulin_ui(ui),
+                    AddTab::Food => self.add_food_ui(ui),
+                }
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Hotkeys: Ctrl+N — insulin, Ctrl+M — food, Ctrl+R — refresh")
+                        .small()
+                        .color(Color32::GRAY),
+                );
+            });
+    }
+
+    fn add_food_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label("Meal time:");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.food_time_input)
+                    .hint_text("HH:MM")
+                    .desired_width(70.0),
+            );
+            if ui.small_button("Now").clicked() {
+                self.food_time_input = Local::now().format("%H:%M").to_string();
+            }
+        });
+        ui.label(
+            RichText::new(format!(
+                "You can log carbs from the last {} h",
+                ADD_DOSE_WINDOW_MIN / 60
+            ))
+            .small()
+            .color(Color32::GRAY),
+        );
+
+        ui.add_space(8.0);
+        ui.label("Carbs, g:");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.food_grams_input)
+                .hint_text("0")
+                .desired_width(70.0),
+        );
+        if let Ok(g) = parse_grams(&self.food_grams_input) {
+            let xe = g / CARB_G_PER_XE;
+            ui.label(
+                RichText::new(format!(
+                    "≈ {:.1} XE, insulin for it: {:.1} U",
+                    xe,
+                    xe * self.settings.xe_ratio
+                ))
+                .small()
+                .color(Color32::GRAY),
+            );
+        }
+
+        ui.add_space(8.0);
+        ui.checkbox(
+            &mut self.food_to_calc,
+            "Include in the “How much to inject” calculation",
+        );
+        ui.add_space(10.0);
+
+        if ui.add(Self::orange_button("Add")).clicked() {
+            match self.prepare_carb_log() {
+                Ok(p) => {
+                    self.pending = Some(p);
+                    self.food_error.clear();
+                    self.food_msg.clear();
+                }
+                Err(e) => {
+                    self.food_error = e;
+                    self.food_msg.clear();
+                }
+            }
+        }
+        if !self.food_error.is_empty() {
+            ui.add_space(6.0);
+            ui.colored_label(Color32::RED, &self.food_error);
+        }
+        if !self.food_msg.is_empty() {
+            ui.add_space(6.0);
+            ui.colored_label(NORMAL_COLOR, &self.food_msg);
+        }
+
+        ui.add_space(14.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.label(RichText::new("Recent entries:").strong());
+        if self.settings.carb_log.is_empty() {
+            ui.label(RichText::new("none yet").color(Color32::GRAY));
+        }
+        let mut remove_id: Option<u64> = None;
+        for e in self.settings.carb_log.iter().rev().take(5) {
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "{}   —   {:.0} g  (≈{:.1} XE)",
+                    fmt_dt(e.ts),
+                    e.grams,
+                    e.grams / CARB_G_PER_XE
+                ));
+                if ui.small_button("Delete").clicked() {
+                    remove_id = Some(e.id);
+                }
+            });
+        }
+        if let Some(id) = remove_id {
+            self.settings.carb_log.retain(|e| e.id != id);
+            self.carbs.retain(|c| c.log_id != Some(id));
+            self.carb_picker_sel.remove(&id);
+            save_settings(&self.settings);
+        }
+    }
+
+    fn add_insulin_ui(&mut self, ui: &mut egui::Ui) {
         ui.label("Dose time:");
         ui.horizontal(|ui| {
             ui.add(
@@ -1468,10 +2106,11 @@ impl App {
         ui.add_space(10.0);
 
         if ui.add(Self::orange_button("Add")).clicked() {
-            match self.try_add_dose() {
-                Ok(m) => {
-                    self.add_msg = m;
+            match self.prepare_insulin_log() {
+                Ok(p) => {
+                    self.pending = Some(p);
                     self.add_error.clear();
+                    self.add_msg.clear();
                 }
                 Err(e) => {
                     self.add_error = e;
@@ -1510,13 +2149,14 @@ impl App {
         ui.label(RichText::new("Report").size(28.0).color(ORANGE).strong());
         ui.add_space(6.0);
 
-        let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+        let w = (ui.available_width() - 2.0 * ui.spacing().item_spacing.x) / 3.0;
         tab_row(
             ui,
             &mut self.report_tab,
             &[
                 (ReportTab::Sugar, "Glucose"),
                 (ReportTab::Insulin, "Insulin"),
+                (ReportTab::Carbs, "Carbs"),
             ],
             w,
         );
@@ -1531,6 +2171,7 @@ impl App {
         match self.report_tab {
             ReportTab::Sugar => self.report_sugar_ui(ui),
             ReportTab::Insulin => self.report_insulin_ui(ui),
+            ReportTab::Carbs => self.report_carbs_ui(ui),
         }
     }
 
@@ -1679,6 +2320,110 @@ impl App {
         }
     }
 
+    fn report_carbs_ui(&mut self, ui: &mut egui::Ui) {
+        let cutoff = Local::now().timestamp() - self.report_hours as i64 * 3600;
+        let entries: Vec<&CarbEntry> = self
+            .settings
+            .carb_log
+            .iter()
+            .filter(|e| e.ts >= cutoff)
+            .collect();
+
+        if entries.is_empty() {
+            ui.label(
+                RichText::new("No carbs for the selected period. Add them in the “+ Dose → Food” tab.")
+                    .color(Color32::GRAY),
+            );
+            return;
+        }
+
+        let mut by_day: BTreeMap<NaiveDate, (f64, usize)> = BTreeMap::new();
+        for e in &entries {
+            if let Some(d) = day_of(e.ts) {
+                let v = by_day.entry(d).or_insert((0.0, 0));
+                v.0 += e.grams;
+                v.1 += 1;
+            }
+        }
+        let total: f64 = entries.iter().map(|e| e.grams).sum();
+        let meals = entries.len();
+        let days = by_day.len().max(1) as f64;
+
+        ui.label(
+            RichText::new(format!(
+                "Total: {:.0} g ({:.1} XE)   Meals: {}",
+                total,
+                total / CARB_G_PER_XE,
+                meals
+            ))
+            .size(16.0)
+            .strong(),
+        );
+        ui.label(format!(
+            "Average per day: {:.0} g ({:.1} XE)   per meal: {:.0} g",
+            total / days,
+            total / days / CARB_G_PER_XE,
+            total / meals as f64
+        ));
+        ui.label(
+            RichText::new(format!(
+                "Averages are over {} day(s) with entries",
+                by_day.len()
+            ))
+            .small()
+            .color(Color32::GRAY),
+        );
+
+        if by_day.len() >= 2 {
+            let mut ranked: Vec<(NaiveDate, f64)> =
+                by_day.iter().map(|(d, v)| (*d, v.0)).collect();
+            ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            ui.add_space(6.0);
+            ui.label(RichText::new("Top days:").strong());
+            for (d, g) in ranked.iter().take(3) {
+                ui.label(format!("{} — {:.0} g ({:.1} XE)", d.format("%m.%d"), g, g / CARB_G_PER_XE));
+            }
+        }
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        let max_day = by_day
+            .values()
+            .map(|v| v.0)
+            .fold(0.0, f64::max)
+            .max(1.0);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, true])
+            .max_height(ui.available_height())
+            .show(ui, |ui| {
+                for (d, (g, n)) in by_day.iter().rev() {
+                    ui.label(format!(
+                        "{} — {:.0} g ({:.1} XE), meals: {}",
+                        d.format("%m.%d.%Y"),
+                        g,
+                        g / CARB_G_PER_XE,
+                        n
+                    ));
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 8.0),
+                        egui::Sense::hover(),
+                    );
+                    let frac = (g / max_day).clamp(0.0, 1.0) as f32;
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(
+                            rect.min,
+                            egui::vec2(rect.width() * frac, rect.height()),
+                        ),
+                        3.0,
+                        ORANGE,
+                    );
+                    ui.add_space(4.0);
+                }
+            });
+    }
+
     fn chart_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Glucose chart").strong().color(ORANGE));
@@ -1765,7 +2510,7 @@ impl App {
         let bg = self.current_bg();
         let isf = self.settings.isf;
         let ready = self.current_calc();
-        let raw = bg.map(|b| calculate(b, isf, 0.0));
+        let raw = bg.map(|b| calculate(b, isf, 0.0, 0.0));
 
         let recent: Vec<InsulinEntry> = {
             let now = Local::now().timestamp();
@@ -1780,10 +2525,28 @@ impl App {
             v
         };
 
+        let recent_carbs: Vec<CarbEntry> = {
+            let now = Local::now().timestamp();
+            let mut v: Vec<CarbEntry> = self
+                .settings
+                .carb_log
+                .iter()
+                .filter(|e| ((now - e.ts) as f64) / 60.0 < CARB_ACTIVE_MIN)
+                .cloned()
+                .collect();
+            v.sort_by_key(|e| std::cmp::Reverse(e.ts));
+            v
+        };
+        let mut remove_carb: Option<usize> = None;
+        let mut do_apply_carbs = false;
+        let mut do_cancel_carbs = false;
+        let carb_grams_total: f64 = self.carbs.iter().map(|c| c.grams).sum();
+
         egui::Window::new(RichText::new("How much to inject").color(ORANGE))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .vscroll(true)
             .show(ctx, |ui| {
                 ui.set_min_width(340.0);
                 tab_row(
@@ -1943,32 +2706,19 @@ impl App {
                                 .color(Color32::GRAY),
                         );
                         if ui.add(Self::orange_button("Add")).clicked() {
-                            let units: f64 = self
-                                .units_input
-                                .trim()
-                                .replace(',', ".")
-                                .parse()
-                                .unwrap_or(-1.0);
-                            if !(units > 0.0 && units <= MAX_UNITS) {
-                                self.dose_error = format!(
-                                    "Enter units: a number greater than 0, at most {:.0}",
-                                    MAX_UNITS
-                                );
-                            } else {
-                                match parse_time_within(&self.time_input, INPUT_WINDOW_MIN) {
-                                    Ok(time) => {
-                                        self.doses.push(Dose {
-                                            time,
-                                            units,
-                                            log_id: None,
-                                            kind: self.calc_kind,
-                                        });
-                                        self.doses.sort_by_key(|d| d.time);
-                                        self.units_input.clear();
-                                        self.dose_error.clear();
-                                    }
-                                    Err(e) => self.dose_error = e,
+                            match parse_units(&self.units_input).and_then(|u| {
+                                parse_time_within(&self.time_input, INPUT_WINDOW_MIN)
+                                    .map(|t| (u, t))
+                            }) {
+                                Ok((units, time)) => {
+                                    self.pending = Some(Pending::InsulinManual {
+                                        units,
+                                        kind: self.calc_kind,
+                                        time,
+                                    });
+                                    self.dose_error.clear();
                                 }
+                                Err(e) => self.dose_error = e,
                             }
                         }
                         if !self.dose_error.is_empty() {
@@ -1977,11 +2727,142 @@ impl App {
 
                         ui.add_space(8.0);
                         ui.separator();
+                        ui.label("Carbs counted in the calculation:");
+                        ui.add_space(4.0);
+                        if self.carbs.is_empty() {
+                            ui.label(RichText::new("none yet").color(Color32::GRAY));
+                        }
+                        let now_c = Local::now();
+                        for (i, c) in self.carbs.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                let active = ((1.0
+                                    - carb_absorbed(
+                                        (now_c - c.time).num_seconds() as f64 / 60.0,
+                                    ))
+                                .clamp(0.0, 1.0)
+                                    * 100.0)
+                                    .round();
+                                ui.label(format!(
+                                    "{}  —  {:.0} g (≈{:.1} XE)  {:.0}% active",
+                                    c.time.format("%H:%M"),
+                                    c.grams,
+                                    c.grams / CARB_G_PER_XE,
+                                    active
+                                ));
+                                if ui.small_button("Remove").clicked() {
+                                    remove_carb = Some(i);
+                                }
+                            });
+                        }
+
+                        ui.add_space(8.0);
+                        if ui.add(Self::orange_button("Add from food log")).clicked() {
+                            self.show_carb_picker = !self.show_carb_picker;
+                            if self.show_carb_picker {
+                                self.carb_picker_sel =
+                                    self.carbs.iter().filter_map(|c| c.log_id).collect();
+                            }
+                        }
+
+                        if self.show_carb_picker {
+                            ui.add_space(6.0);
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.label("Meals from the food log (still active):");
+                                if recent_carbs.is_empty() {
+                                    ui.label(
+                                        RichText::new(
+                                            "No recent meals. Add them in the “+ Dose → Food” tab.",
+                                        )
+                                        .color(Color32::GRAY),
+                                    );
+                                }
+                                for e in &recent_carbs {
+                                    let mut checked = self.carb_picker_sel.contains(&e.id);
+                                    if ui
+                                        .checkbox(
+                                            &mut checked,
+                                            format!(
+                                                "{}  —  {:.0} g (≈{:.1} XE)",
+                                                fmt_ts(e.ts),
+                                                e.grams,
+                                                e.grams / CARB_G_PER_XE
+                                            ),
+                                        )
+                                        .changed()
+                                    {
+                                        if checked {
+                                            self.carb_picker_sel.insert(e.id);
+                                        } else {
+                                            self.carb_picker_sel.remove(&e.id);
+                                        }
+                                    }
+                                }
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if ui.add(Self::orange_button("Apply")).clicked() {
+                                        do_apply_carbs = true;
+                                    }
+                                    if ui.button("Cancel").clicked() {
+                                        do_cancel_carbs = true;
+                                    }
+                                });
+                            });
+                        }
+
+                        ui.add_space(6.0);
+                        ui.label("Add carbs manually:");
+                        ui.horizontal(|ui| {
+                            ui.label("Time");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.carb_time_input)
+                                    .hint_text("HH:MM")
+                                    .desired_width(60.0),
+                            );
+                            if ui.small_button("Now").clicked() {
+                                self.carb_time_input = Local::now().format("%H:%M").to_string();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Carbs, g");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.carb_grams_input)
+                                    .hint_text("0")
+                                    .desired_width(60.0),
+                            );
+                        });
+                        if ui.add(Self::orange_button("Add")).clicked() {
+                            match parse_grams(&self.carb_grams_input).and_then(|g| {
+                                parse_time_within(&self.carb_time_input, CARB_ACTIVE_MIN as i64)
+                                    .map(|t| (g, t))
+                            }) {
+                                Ok((grams, time)) => {
+                                    self.pending = Some(Pending::CarbManual { grams, time });
+                                    self.carb_error.clear();
+                                }
+                                Err(e) => self.carb_error = e,
+                            }
+                        }
+                        if !self.carb_error.is_empty() {
+                            ui.colored_label(Color32::RED, &self.carb_error);
+                        }
+
+                        ui.add_space(8.0);
+                        ui.separator();
                         if let Some(c) = &ready {
                             ui.label(format!(
-                                "Correction needed: {:.2} U\nActive insulin: ≈{:.2} U",
-                                c.correction, c.iob
+                                "Correction for glucose: {:.2} U\nCarbs ({:.0} g ≈ {:.1} XE): {:.2} U\nActive insulin: ≈{:.2} U",
+                                c.correction,
+                                carb_grams_total,
+                                carb_grams_total / CARB_G_PER_XE,
+                                c.carb_dose,
+                                c.iob
                             ));
+                            if c.low {
+                                ui.colored_label(
+                                    Color32::RED,
+                                    "Glucose is low — do not inject; treat the low first.",
+                                );
+                            }
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(format!("Ready value: {:.1} U", c.dose))
@@ -2012,9 +2893,19 @@ impl App {
         if do_cancel {
             self.show_picker = false;
         }
+        if let Some(i) = remove_carb {
+            self.carbs.remove(i);
+        }
+        if do_apply_carbs {
+            self.apply_carb_picker();
+        }
+        if do_cancel_carbs {
+            self.show_carb_picker = false;
+        }
         if !open {
             self.show_calc = false;
             self.show_picker = false;
+            self.show_carb_picker = false;
         }
     }
 
@@ -2210,6 +3101,8 @@ impl eframe::App for App {
         self.doses.retain(|d| {
             ((now - d.time).num_seconds() as f64 / 60.0) < d.kind.duration_min()
         });
+        self.carbs
+            .retain(|c| ((now - c.time).num_seconds() as f64 / 60.0) < CARB_ACTIVE_MIN);
 
         let cutoff = now.timestamp() - CAL_MAX_AGE_SEC;
         let before = self.settings.cal.len();
@@ -2224,11 +3117,36 @@ impl eframe::App for App {
         if self.settings.insulin_log.len() != before {
             save_settings(&self.settings);
         }
+        let before_carbs = self.settings.carb_log.len();
+        self.settings.carb_log.retain(|e| e.ts >= log_cutoff);
+        if self.settings.carb_log.len() != before_carbs {
+            save_settings(&self.settings);
+        }
 
         let logged_in = matches!(
             self.screen,
             Screen::Main | Screen::AddDose | Screen::Report | Screen::Address
         );
+
+        // Hotkeys: Ctrl+R refresh, Ctrl+N insulin dose, Ctrl+M carbs dose
+        if logged_in && self.pending.is_none() {
+            let (hk_r, hk_n, hk_m) = ctx.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::CTRL, egui::Key::R),
+                    i.consume_key(egui::Modifiers::CTRL, egui::Key::N),
+                    i.consume_key(egui::Modifiers::CTRL, egui::Key::M),
+                )
+            });
+            if hk_r {
+                self.start_fetch(ctx, true);
+            }
+            if hk_n {
+                self.open_add(AddTab::Insulin);
+            }
+            if hk_m {
+                self.open_add(AddTab::Food);
+            }
+        }
         if logged_in
             && !self.loading
             && self.last_fetch.elapsed() >= Duration::from_secs(REFRESH_SECS)
@@ -2241,6 +3159,20 @@ impl eframe::App for App {
             .exact_height(8.0)
             .frame(egui::Frame::none().fill(ORANGE))
             .show(ctx, |_| {});
+
+        egui::TopBottomPanel::bottom("version")
+            .exact_height(20.0)
+            .frame(egui::Frame::none().fill(bg))
+            .show(ctx, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!("version {}", VERSION))
+                            .small()
+                            .color(Color32::GRAY),
+                    );
+                });
+            });
 
         if logged_in {
             egui::TopBottomPanel::bottom("nav")
@@ -2291,6 +3223,8 @@ impl eframe::App for App {
             save_settings(&self.settings);
             ctx.request_repaint();
         }
+
+        self.confirm_ui(ctx);
     }
 }
 
