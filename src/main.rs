@@ -4,13 +4,16 @@ use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, NaiveTime, 
 use eframe::egui::{self, Color32, RichText};
 use egui_plot::{HLine, Line, Plot, PlotPoints, Points};
 use serde::{Deserialize, Serialize};
+use tray_icon::{Icon, TrayIconBuilder};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const ORANGE: Color32 = Color32::from_rgb(255, 140, 0);
 const LIGHT_ORANGE: Color32 = Color32::from_rgb(255, 232, 204);
 const WHITE: Color32 = Color32::WHITE;
+const DARK_BG: Color32 = Color32::from_rgb(24, 24, 27);
 
 const LOW_COLOR: Color32 = Color32::from_rgb(211, 47, 47);
 const NORMAL_COLOR: Color32 = Color32::from_rgb(76, 175, 80);
@@ -21,7 +24,10 @@ const HIGH_LIMIT: f64 = 10.0;
 
 const ZERO_BELOW: f64 = 7.0;
 const TARGET: f64 = 6.0;
-const DIA_MIN: f64 = 240.0;
+const FORECAST_TARGET: f64 = 8.0;
+// Basal insulin (Intermediate / Long / UltraLong) acts as a flat background level, so by default
+// it is NOT subtracted from the correction dose and NOT used in the forecast. Set to true to count it.
+const BASAL_COUNTS_IN_CALC: bool = false;
 const INPUT_WINDOW_MIN: i64 = 120;
 const ADD_DOSE_WINDOW_MIN: i64 = 12 * 60;
 const MAX_UNITS: f64 = 100.0;
@@ -36,6 +42,9 @@ const HISTORY_FULL: u32 = 2016;
 const HISTORY_LIGHT: u32 = 36;
 const HISTORY_KEEP_MS: i64 = 7 * 24 * 3600 * 1000;
 const FULL_RELOAD_SECS: u64 = 1800;
+// UI font taken from C:\Windows\Fonts. "segoeui.ttf" = regular (noticeably heavier than egui's
+// default light font); use "seguisb.ttf" for semibold if you want it even bolder.
+const FONT_FILE: &str = "segoeui.ttf";
 
 #[derive(Serialize, Deserialize, Clone)]
 struct CalPair {
@@ -44,11 +53,136 @@ struct CalPair {
     cgm: f64,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum InsulinKind {
+    UltraRapid,
+    #[default]
+    Rapid,
+    Short,
+    Intermediate,
+    Long,
+    UltraLong,
+}
+
+impl InsulinKind {
+    const ALL: [InsulinKind; 6] = [
+        InsulinKind::UltraRapid,
+        InsulinKind::Rapid,
+        InsulinKind::Short,
+        InsulinKind::Intermediate,
+        InsulinKind::Long,
+        InsulinKind::UltraLong,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            InsulinKind::UltraRapid => "UltraRapid",
+            InsulinKind::Rapid => "Rapid",
+            InsulinKind::Short => "Short",
+            InsulinKind::Intermediate => "Intermediate",
+            InsulinKind::Long => "Long",
+            InsulinKind::UltraLong => "UltraLong",
+        }
+    }
+
+    // Approximate time-action values in minutes (CDC, MSD Manual, Diabetes Metab J tables).
+    // Real values differ between brands and people.
+    fn onset_min(self) -> f64 {
+        match self {
+            InsulinKind::UltraRapid => 5.0,
+            InsulinKind::Rapid => 15.0,
+            InsulinKind::Short => 30.0,
+            InsulinKind::Intermediate => 120.0,
+            InsulinKind::Long => 120.0,
+            InsulinKind::UltraLong => 360.0,
+        }
+    }
+
+    fn peak_min(self) -> Option<f64> {
+        match self {
+            InsulinKind::UltraRapid => Some(75.0),
+            InsulinKind::Rapid => Some(90.0),
+            InsulinKind::Short => Some(150.0),
+            InsulinKind::Intermediate => Some(420.0),
+            InsulinKind::Long | InsulinKind::UltraLong => None,
+        }
+    }
+
+    fn duration_min(self) -> f64 {
+        match self {
+            InsulinKind::UltraRapid => 270.0,
+            InsulinKind::Rapid => 240.0,
+            InsulinKind::Short => 390.0,
+            InsulinKind::Intermediate => 840.0,
+            InsulinKind::Long => 1440.0,
+            InsulinKind::UltraLong => 2160.0,
+        }
+    }
+
+    // Whether doses of this type are used in the correction dose and the forecast.
+    fn counts(self) -> bool {
+        BASAL_COUNTS_IN_CALC
+            || matches!(
+                self,
+                InsulinKind::UltraRapid | InsulinKind::Rapid | InsulinKind::Short
+            )
+    }
+
+    fn describe(self) -> String {
+        let peak = match self.peak_min() {
+            Some(p) => format!("peak ≈{}", fmt_span(p as i64)),
+            None => "no pronounced peak".to_string(),
+        };
+        format!(
+            "Starts working ≈{}, {}, lasts ≈{}",
+            fmt_span(self.onset_min() as i64),
+            peak,
+            fmt_span(self.duration_min() as i64)
+        )
+    }
+
+    // Share (0..1) of the insulin's total glucose-lowering effect delivered t minutes after injection.
+    fn effect_fraction(self, t: f64) -> f64 {
+        let o = self.onset_min();
+        let d = self.duration_min();
+        if t <= o {
+            return 0.0;
+        }
+        if t >= d {
+            return 1.0;
+        }
+        match self.peak_min() {
+            None => (t - o) / (d - o),
+            Some(p) => {
+                let a = 2.0 / (d - o);
+                if t <= p {
+                    a * (t - o).powi(2) / (2.0 * (p - o))
+                } else {
+                    let fp = a * (p - o) / 2.0;
+                    fp + a * ((d - p).powi(2) - (d - t).powi(2)) / (2.0 * (d - p))
+                }
+            }
+        }
+    }
+}
+
+fn fmt_span(min: i64) -> String {
+    let h = min / 60;
+    let m = min % 60;
+    match (h, m) {
+        (0, m) => format!("{} min", m),
+        (h, 0) => format!("{} h", h),
+        (h, m) => format!("{} h {} min", h, m),
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 struct InsulinEntry {
     id: u64,
     ts: i64,
     units: f64,
+    #[serde(default)]
+    kind: InsulinKind,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -63,6 +197,8 @@ struct Settings {
     cal: Vec<CalPair>,
     #[serde(default)]
     insulin_log: Vec<InsulinEntry>,
+    #[serde(default)]
+    dark: bool,
 }
 
 fn default_true() -> bool {
@@ -78,6 +214,7 @@ impl Default for Settings {
             use_cal: true,
             cal: Vec::new(),
             insulin_log: Vec::new(),
+            dark: false,
         }
     }
 }
@@ -100,6 +237,282 @@ fn save_settings(s: &Settings) {
     if let Ok(text) = serde_json::to_string(s) {
         let _ = std::fs::write(settings_path(), text);
     }
+}
+
+fn bg_color(dark: bool) -> Color32 {
+    if dark {
+        DARK_BG
+    } else {
+        WHITE
+    }
+}
+
+fn apply_theme(ctx: &egui::Context, dark: bool) {
+    let mut v = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    let bg = bg_color(dark);
+    v.panel_fill = bg;
+    v.window_fill = bg;
+    v.selection.bg_fill = ORANGE;
+    let hover = if dark {
+        Color32::from_rgb(70, 45, 15)
+    } else {
+        LIGHT_ORANGE
+    };
+    v.widgets.hovered.bg_fill = hover;
+    v.widgets.hovered.weak_bg_fill = hover;
+    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, ORANGE);
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.5_f32, ORANGE);
+    ctx.set_visuals(v);
+}
+
+fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let dir = std::path::PathBuf::from(
+        std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()),
+    )
+    .join("Fonts");
+    let mut added: Vec<String> = Vec::new();
+    for (key, file) in [("ui_main", FONT_FILE), ("ui_symbols", "seguisym.ttf")] {
+        if let Ok(bytes) = std::fs::read(dir.join(file)) {
+            fonts
+                .font_data
+                .insert(key.to_owned(), egui::FontData::from_owned(bytes).into());
+            added.push(key.to_owned());
+        }
+    }
+    if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        for (i, key) in added.into_iter().enumerate() {
+            list.insert(i, key);
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+// 3x5 pixel digits for the tray icon: (width in columns, rows as bit masks)
+fn tray_glyph(c: char) -> (usize, [u8; 5]) {
+    match c {
+        '0' => (3, [0b111, 0b101, 0b101, 0b101, 0b111]),
+        '1' => (3, [0b010, 0b110, 0b010, 0b010, 0b111]),
+        '2' => (3, [0b111, 0b001, 0b111, 0b100, 0b111]),
+        '3' => (3, [0b111, 0b001, 0b111, 0b001, 0b111]),
+        '4' => (3, [0b101, 0b101, 0b111, 0b001, 0b001]),
+        '5' => (3, [0b111, 0b100, 0b111, 0b001, 0b111]),
+        '6' => (3, [0b111, 0b100, 0b111, 0b101, 0b111]),
+        '7' => (3, [0b111, 0b001, 0b010, 0b010, 0b010]),
+        '8' => (3, [0b111, 0b101, 0b111, 0b101, 0b111]),
+        '9' => (3, [0b111, 0b101, 0b111, 0b001, 0b111]),
+        '.' => (1, [0, 0, 0, 0, 1]),
+        '-' => (3, [0, 0, 0b111, 0, 0]),
+        _ => (3, [0; 5]),
+    }
+}
+
+// Rounded colored square with white digits, e.g. "7.7"
+fn make_tray_icon(text: &str, bg: Color32) -> Option<Icon> {
+    const S: usize = 32;
+    let glyphs: Vec<(usize, [u8; 5])> = text.chars().map(tray_glyph).collect();
+    let cols: usize =
+        glyphs.iter().map(|g| g.0).sum::<usize>() + glyphs.len().saturating_sub(1);
+    let sx = ((S - 2) / cols.max(1)).clamp(1, 4);
+    let sy = 5;
+    let x0 = S.saturating_sub(cols * sx) / 2;
+    let y0 = S.saturating_sub(5 * sy) / 2;
+    let mut rgba = vec![0u8; S * S * 4];
+
+    let radius = 6.0_f32;
+    for y in 0..S {
+        for x in 0..S {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            let nx = fx.clamp(radius, S as f32 - radius);
+            let ny = fy.clamp(radius, S as f32 - radius);
+            if ((fx - nx).powi(2) + (fy - ny).powi(2)).sqrt() <= radius {
+                let i = (y * S + x) * 4;
+                rgba[i] = bg.r();
+                rgba[i + 1] = bg.g();
+                rgba[i + 2] = bg.b();
+                rgba[i + 3] = 255;
+            }
+        }
+    }
+
+    let mut pen = x0;
+    for (w, rows) in glyphs {
+        for (ry, bits) in rows.iter().enumerate() {
+            let bits = *bits;
+            for col in 0..w {
+                if bits & (1u8 << (w - 1 - col)) != 0 {
+                    for dy in 0..sy {
+                        for dx in 0..sx {
+                            let px = pen + col * sx + dx;
+                            let py = y0 + ry * sy + dy;
+                            if px < S && py < S {
+                                let i = (py * S + px) * 4;
+                                rgba[i] = 255;
+                                rgba[i + 1] = 255;
+                                rgba[i + 2] = 255;
+                                rgba[i + 3] = 255;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pen += (w + 1) * sx;
+    }
+    Icon::from_rgba(rgba, S as u32, S as u32).ok()
+}
+
+// State shared between the UI, the tray thread and the background poller.
+// The tray runs on its own thread, so it keeps updating even when the window is minimized
+// (egui does not call `update` for a minimized window).
+struct Shared {
+    url: String,
+    raw: Option<(f64, &'static str, i64)>, // sensor mmol/L, trend arrow, timestamp ms
+    offset: f64,                           // applied meter calibration offset
+    last_update: Instant,
+    quit: bool,
+}
+
+type SharedRef = Arc<Mutex<Shared>>;
+
+fn tray_state(shared: &SharedRef) -> (String, Color32, String) {
+    let gray = Color32::from_gray(120);
+    let g = match shared.lock() {
+        Ok(g) => g,
+        Err(_) => return ("--".to_string(), gray, "Juno: no data".to_string()),
+    };
+    match g.raw {
+        Some((mmol, trend, ts_ms)) => {
+            let bg = (mmol + g.offset).max(0.0);
+            let age_min = ((Local::now().timestamp_millis() - ts_ms) / 60_000).max(0);
+            let stale = age_min > 15;
+            let color = if stale {
+                gray
+            } else if bg < LOW_LIMIT {
+                LOW_COLOR
+            } else if bg > HIGH_LIMIT {
+                HIGH_COLOR
+            } else {
+                NORMAL_COLOR
+            };
+            let tip = format!(
+                "Glucose {:.1} mmol/L {}{}",
+                bg,
+                trend,
+                if stale { " (stale data)" } else { "" }
+            );
+            (format!("{:.1}", bg), color, tip)
+        }
+        None => ("--".to_string(), gray, "Juno: no data".to_string()),
+    }
+}
+
+// The tray icon's hidden window lives on this thread, so its messages must be pumped here.
+fn pump_messages() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    };
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut msg, std::mem::zeroed(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+fn spawn_tray_thread(shared: SharedRef) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("tray".into())
+        .spawn(move || {
+            let gray = Color32::from_gray(120);
+            let Some(icon) = make_tray_icon("--", gray) else {
+                return;
+            };
+            let Ok(tray) = TrayIconBuilder::new()
+                .with_icon(icon)
+                .with_tooltip("Juno")
+                .build()
+            else {
+                return;
+            };
+            let mut last: Option<(String, Color32, String)> = None;
+            loop {
+                pump_messages();
+                if shared.lock().map(|g| g.quit).unwrap_or(false) {
+                    break;
+                }
+                let state = tray_state(&shared);
+                if last.as_ref() != Some(&state) {
+                    if let Some(icon) = make_tray_icon(&state.0, state.1) {
+                        let _ = tray.set_icon(Some(icon));
+                    }
+                    let _ = tray.set_tooltip(Some(state.2.as_str()));
+                    last = Some(state);
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            drop(tray);
+        })
+        .ok()
+}
+
+// Fetches the latest reading in the background when the UI has not refreshed it recently
+// (for example while the window is minimized).
+fn spawn_poller(shared: SharedRef) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(5));
+        let (url, due, quit) = match shared.lock() {
+            Ok(g) => (
+                g.url.clone(),
+                g.last_update.elapsed() >= Duration::from_secs(REFRESH_SECS),
+                g.quit,
+            ),
+            Err(_) => return,
+        };
+        if quit {
+            return;
+        }
+        if url.trim().is_empty() || !due {
+            continue;
+        }
+        let result = fetch(&url, 1);
+        if let Ok(mut g) = shared.lock() {
+            if let Ok(f) = result {
+                let newer = g.raw.map_or(true, |(_, _, ts)| f.latest.ts_ms >= ts);
+                if newer {
+                    g.raw = Some((f.latest.mmol, f.latest.trend, f.latest.ts_ms));
+                }
+            }
+            g.last_update = Instant::now();
+        }
+    });
+}
+
+fn theme_switch(ui: &mut egui::Ui, dark: &mut bool) -> egui::Response {
+    let (rect, mut resp) =
+        ui.allocate_exact_size(egui::vec2(46.0, 24.0), egui::Sense::click());
+    if resp.clicked() {
+        *dark = !*dark;
+        resp.mark_changed();
+    }
+    let t = ui.ctx().animate_bool(resp.id, *dark);
+    let r = rect.height() / 2.0;
+    let track = if *dark {
+        ORANGE
+    } else {
+        Color32::from_gray(200)
+    };
+    ui.painter().rect_filled(rect, r, track);
+    let x = egui::lerp((rect.left() + r)..=(rect.right() - r), t);
+    ui.painter()
+        .circle_filled(egui::pos2(x, rect.center().y), r - 3.0, WHITE);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 #[derive(Clone)]
@@ -165,18 +578,66 @@ struct Dose {
     time: DateTime<Local>,
     units: f64,
     log_id: Option<u64>,
+    kind: InsulinKind,
 }
 
 fn active_iob(doses: &[Dose]) -> f64 {
     let now = Local::now();
     doses
         .iter()
+        .filter(|d| d.kind.counts())
         .map(|d| {
             let mins = (now - d.time).num_seconds() as f64 / 60.0;
-            let remaining = (1.0 - mins / DIA_MIN).clamp(0.0, 1.0);
+            let remaining = (1.0 - mins / d.kind.duration_min()).clamp(0.0, 1.0);
             d.units * remaining
         })
         .sum()
+}
+
+enum Forecast {
+    Already,
+    NoInsulin,
+    In(i64),
+    Never,
+}
+
+// Predicts when glucose falls below FORECAST_TARGET using only the remaining action of counted doses.
+fn forecast_below(bg: f64, isf: f64, doses: &[Dose]) -> Option<Forecast> {
+    if isf <= 0.0 {
+        return None;
+    }
+    if bg < FORECAST_TARGET {
+        return Some(Forecast::Already);
+    }
+    let now = Local::now();
+    let active: Vec<(f64, InsulinKind, f64)> = doses
+        .iter()
+        .filter(|d| d.kind.counts())
+        .map(|d| {
+            let age = ((now - d.time).num_seconds() as f64 / 60.0).max(0.0);
+            (d.units, d.kind, age)
+        })
+        .filter(|(_, k, age)| *age < k.duration_min())
+        .collect();
+    if active.is_empty() {
+        return Some(Forecast::NoInsulin);
+    }
+    let horizon = active
+        .iter()
+        .map(|(_, k, age)| k.duration_min() - age)
+        .fold(0.0, f64::max)
+        .ceil() as i64;
+    for m in 1..=horizon {
+        let t = m as f64;
+        let drop: f64 = active
+            .iter()
+            .map(|(u, k, age)| u * isf * (k.effect_fraction(age + t) - k.effect_fraction(*age)))
+            .sum();
+        if bg - drop < FORECAST_TARGET {
+            return Some(Forecast::In(m));
+        }
+    }
+    Some(Forecast::Never)
 }
 
 struct CalcResult {
@@ -270,6 +731,7 @@ fn tab_row<T: PartialEq + Copy>(
     items: &[(T, &str)],
     width: f32,
 ) {
+    let bg = ui.visuals().panel_fill;
     ui.horizontal(|ui| {
         for &(value, label) in items {
             let selected = *current == value;
@@ -277,7 +739,7 @@ fn tab_row<T: PartialEq + Copy>(
                 egui::Button::new(RichText::new(label).color(WHITE).strong().size(15.0))
                     .fill(ORANGE)
             } else {
-                egui::Button::new(RichText::new(label).color(ORANGE).size(15.0)).fill(WHITE)
+                egui::Button::new(RichText::new(label).color(ORANGE).size(15.0)).fill(bg)
             }
             .min_size(egui::vec2(width, 34.0));
             if ui.add(btn).clicked() {
@@ -290,6 +752,13 @@ fn tab_row<T: PartialEq + Copy>(
 fn draw_pie(ui: &mut egui::Ui, slices: &[(f64, Color32)], radius: f32, avg_text: &str) {
     let size = egui::vec2(radius * 2.0 + 8.0, radius * 2.0 + 8.0);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let bg = ui.visuals().panel_fill;
+    let text_col = ui.visuals().strong_text_color();
+    let empty = if ui.visuals().dark_mode {
+        Color32::from_gray(60)
+    } else {
+        Color32::from_gray(225)
+    };
     let painter = ui.painter_at(rect);
     let center = rect.center();
     let total: f64 = slices.iter().map(|s| s.0).sum();
@@ -315,21 +784,21 @@ fn draw_pie(ui: &mut egui::Ui, slices: &[(f64, Color32)], radius: f32, avg_text:
             painter.add(egui::Shape::mesh(mesh));
             if nonzero > 1 {
                 let d = egui::vec2(start.cos(), start.sin()) * radius;
-                painter.line_segment([center, center + d], egui::Stroke::new(2.0_f32, WHITE));
+                painter.line_segment([center, center + d], egui::Stroke::new(2.0_f32, bg));
             }
             start += sweep;
         }
     } else {
-        painter.circle_filled(center, radius, Color32::from_gray(225));
+        painter.circle_filled(center, radius, empty);
     }
 
-    painter.circle_filled(center, radius * 0.55, WHITE);
+    painter.circle_filled(center, radius * 0.55, bg);
     painter.text(
         center - egui::vec2(0.0, 9.0),
         egui::Align2::CENTER_CENTER,
         avg_text,
         egui::FontId::proportional(28.0),
-        Color32::from_rgb(40, 40, 40),
+        text_col,
     );
     painter.text(
         center + egui::vec2(0.0, 15.0),
@@ -396,6 +865,8 @@ struct App {
     add_time_input: String,
     add_units_input: String,
     add_to_calc: bool,
+    add_kind: InsulinKind,
+    calc_kind: InsulinKind,
     add_error: String,
     add_msg: String,
 
@@ -403,22 +874,17 @@ struct App {
     cal_value_input: String,
     cal_time_input: String,
     cal_error: String,
+
+    shared: SharedRef,
+    tray_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let mut v = egui::Visuals::light();
-        v.panel_fill = WHITE;
-        v.window_fill = WHITE;
-        v.selection.bg_fill = ORANGE;
-        v.widgets.hovered.bg_fill = LIGHT_ORANGE;
-        v.widgets.hovered.weak_bg_fill = LIGHT_ORANGE;
-        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, ORANGE);
-        v.widgets.hovered.bg_stroke = egui::Stroke::new(1.5f32, ORANGE);
-        cc.egui_ctx.set_visuals(v);
-
         let (tx, rx) = channel();
         let settings = load_settings();
+        apply_theme(&cc.egui_ctx, settings.dark);
+        setup_fonts(&cc.egui_ctx);
         let screen = if settings.accepted {
             Screen::Setup
         } else {
@@ -429,15 +895,28 @@ impl App {
         let doses: Vec<Dose> = settings
             .insulin_log
             .iter()
-            .filter(|e| ((now_ts - e.ts) as f64) / 60.0 < DIA_MIN)
+            .filter(|e| ((now_ts - e.ts) as f64) / 60.0 < e.kind.duration_min())
             .filter_map(|e| {
                 Local.timestamp_opt(e.ts, 0).single().map(|t| Dose {
                     time: t,
                     units: e.units,
                     log_id: Some(e.id),
+                    kind: e.kind,
                 })
             })
             .collect();
+
+        let shared: SharedRef = Arc::new(Mutex::new(Shared {
+            url: settings.url.clone(),
+            raw: None,
+            offset: 0.0,
+            last_update: Instant::now()
+                .checked_sub(Duration::from_secs(3600))
+                .unwrap_or_else(Instant::now),
+            quit: false,
+        }));
+        let tray_thread = spawn_tray_thread(shared.clone());
+        spawn_poller(shared.clone());
 
         App {
             screen,
@@ -474,12 +953,16 @@ impl App {
             add_time_input: String::new(),
             add_units_input: String::new(),
             add_to_calc: true,
+            add_kind: InsulinKind::Rapid,
+            calc_kind: InsulinKind::Rapid,
             add_error: String::new(),
             add_msg: String::new(),
             show_cal: false,
             cal_value_input: String::new(),
             cal_time_input: String::new(),
             cal_error: String::new(),
+            shared,
+            tray_thread,
         }
     }
 
@@ -594,6 +1077,7 @@ impl App {
                         time: t,
                         units: e.units,
                         log_id: Some(e.id),
+                        kind: e.kind,
                     });
                 }
             }
@@ -628,24 +1112,27 @@ impl App {
             id,
             ts: dt.timestamp(),
             units,
+            kind: self.add_kind,
         });
         self.settings.insulin_log.sort_by_key(|e| e.ts);
         save_settings(&self.settings);
 
         let age_min = (Local::now() - dt).num_seconds() as f64 / 60.0;
-        if self.add_to_calc && age_min < DIA_MIN {
+        if self.add_to_calc && age_min < self.add_kind.duration_min() {
             self.doses.push(Dose {
                 time: dt,
                 units,
                 log_id: Some(id),
+                kind: self.add_kind,
             });
             self.doses.sort_by_key(|d| d.time);
         }
         self.add_units_input.clear();
         Ok(format!(
-            "Added: {} — {:.1} U",
+            "Added: {} — {:.1} U ({})",
             dt.format("%m.%d %H:%M"),
-            units
+            units,
+            self.add_kind.label()
         ))
     }
 
@@ -735,6 +1222,7 @@ impl App {
     }
 
     fn nav_ui(&mut self, ui: &mut egui::Ui) {
+        let bg = ui.visuals().panel_fill;
         ui.horizontal(|ui| {
             let w = (ui.available_width() - 3.0 * ui.spacing().item_spacing.x) / 4.0;
             for (screen, label) in [
@@ -748,7 +1236,7 @@ impl App {
                     egui::Button::new(RichText::new(label).color(WHITE).strong().size(15.0))
                         .fill(ORANGE)
                 } else {
-                    egui::Button::new(RichText::new(label).color(ORANGE).size(15.0)).fill(WHITE)
+                    egui::Button::new(RichText::new(label).color(ORANGE).size(15.0)).fill(bg)
                 }
                 .min_size(egui::vec2(w, 38.0));
                 if ui.add(btn).clicked() && !selected {
@@ -783,7 +1271,7 @@ impl App {
                 let color = if bg >= ZERO_BELOW {
                     Color32::from_rgb(220, 90, 0)
                 } else {
-                    Color32::from_rgb(40, 40, 40)
+                    ui.visuals().strong_text_color()
                 };
                 ui.label(
                     RichText::new(format!("{:.1}", bg))
@@ -825,7 +1313,7 @@ impl App {
             } else {
                 (
                     format!("Latest reading: {} ({})", fmt_ts_ms(r.ts_ms), age_text),
-                    Color32::from_rgb(90, 90, 90),
+                    ui.visuals().weak_text_color(),
                 )
             };
             ui.label(RichText::new(txt).size(14.0).color(col));
@@ -887,6 +1375,39 @@ impl App {
             self.start_fetch(ctx, true);
         }
 
+        if let Some(bg) = self.current_bg() {
+            if let Some(f) = forecast_below(bg, self.settings.isf, &self.doses) {
+                ui.add_space(12.0);
+                let headline = match f {
+                    Forecast::Already => {
+                        format!("Glucose is already below {:.0} mmol/L", FORECAST_TARGET)
+                    }
+                    Forecast::NoInsulin => {
+                        "No active insulin counted — nothing is lowering glucose".to_string()
+                    }
+                    Forecast::Never => format!(
+                        "Active insulin will not bring glucose below {:.0} mmol/L",
+                        FORECAST_TARGET
+                    ),
+                    Forecast::In(m) => format!(
+                        "Below {:.0} mmol/L in ≈ {}  (≈ {})",
+                        FORECAST_TARGET,
+                        fmt_span(m),
+                        (Local::now() + ChronoDuration::minutes(m)).format("%H:%M")
+                    ),
+                };
+                ui.label(RichText::new("Forecast").strong().color(ORANGE));
+                ui.label(RichText::new(headline).size(16.0));
+                ui.label(
+                    RichText::new(
+                        "Rough estimate from the doses counted above; food and activity are not taken into account.",
+                    )
+                    .small()
+                    .color(Color32::GRAY),
+                );
+            }
+        }
+
         if self.show_calc {
             self.calc_window(ctx);
         }
@@ -934,6 +1455,28 @@ impl App {
         );
 
         ui.add_space(8.0);
+        ui.label("Insulin type:");
+        ui.horizontal_wrapped(|ui| {
+            for k in InsulinKind::ALL {
+                ui.selectable_value(&mut self.add_kind, k, k.label());
+            }
+        });
+        ui.label(
+            RichText::new(self.add_kind.describe())
+                .small()
+                .color(Color32::GRAY),
+        );
+        if !self.add_kind.counts() {
+            ui.label(
+                RichText::new(
+                    "Basal insulin: logged, but not subtracted from the correction dose or used in the forecast.",
+                )
+                .small()
+                .color(Color32::GRAY),
+            );
+        }
+
+        ui.add_space(8.0);
         ui.checkbox(
             &mut self.add_to_calc,
             "Include in the “How much to inject” calculation",
@@ -969,7 +1512,12 @@ impl App {
             ui.label(RichText::new("none yet").color(Color32::GRAY));
         }
         for e in self.settings.insulin_log.iter().rev().take(5) {
-            ui.label(format!("{}   —   {:.1} U", fmt_dt(e.ts), e.units));
+            ui.label(format!(
+                "{}   —   {:.1} U   {}",
+                fmt_dt(e.ts),
+                e.units,
+                e.kind.label()
+            ));
         }
     }
 
@@ -1126,7 +1674,12 @@ impl App {
                         );
                     }
                     ui.horizontal(|ui| {
-                        ui.label(format!("{}   —   {:.1} U", fmt_ts(e.ts), e.units));
+                        ui.label(format!(
+                            "{}   —   {:.1} U   {}",
+                            fmt_ts(e.ts),
+                            e.units,
+                            e.kind.label()
+                        ));
                         if ui.small_button("Delete").clicked() {
                             remove_id = Some(e.id);
                         }
@@ -1181,6 +1734,12 @@ impl App {
             })
             .collect();
 
+        let mark_color = if ui.visuals().dark_mode {
+            Color32::WHITE
+        } else {
+            Color32::BLACK
+        };
+
         Plot::new("bg_plot")
             .height(190.0)
             .allow_drag(false)
@@ -1201,13 +1760,13 @@ impl App {
                     plot_ui.points(
                         Points::new(PlotPoints::from(marks))
                             .radius(5.0_f32)
-                            .color(Color32::BLACK)
+                            .color(mark_color)
                             .name("Meter"),
                     );
                 }
             });
         ui.label(
-            RichText::new("Black dots — meter readings. Lines: 3.9 and 10 mmol/L.")
+            RichText::new("Dots — meter readings. Lines: 3.9 and 10 mmol/L.")
                 .small()
                 .color(Color32::GRAY),
         );
@@ -1230,7 +1789,7 @@ impl App {
                 .settings
                 .insulin_log
                 .iter()
-                .filter(|e| ((now - e.ts) as f64) / 60.0 < DIA_MIN)
+                .filter(|e| ((now - e.ts) as f64) / 60.0 < e.kind.duration_min())
                 .cloned()
                 .collect();
             v.sort_by_key(|e| std::cmp::Reverse(e.ts));
@@ -1292,11 +1851,18 @@ impl App {
                         }
                         for (i, d) in self.doses.iter().enumerate() {
                             ui.horizontal(|ui| {
-                                let tag = if d.log_id.is_some() { "  (from log)" } else { "" };
+                                let mut tag = String::new();
+                                if d.log_id.is_some() {
+                                    tag.push_str("  (from log)");
+                                }
+                                if !d.kind.counts() {
+                                    tag.push_str("  (basal, not counted)");
+                                }
                                 ui.label(format!(
-                                    "{}  —  {:.1} U{}",
+                                    "{}  —  {:.1} U  {}{}",
                                     d.time.format("%H:%M"),
                                     d.units,
+                                    d.kind.label(),
                                     tag
                                 ));
                                 if ui.small_button("Remove").clicked() {
@@ -1317,10 +1883,7 @@ impl App {
                         if self.show_picker {
                             ui.add_space(6.0);
                             egui::Frame::group(ui.style()).show(ui, |ui| {
-                                ui.label(format!(
-                                    "Doses from the log (last {:.0} h):",
-                                    DIA_MIN / 60.0
-                                ));
+                                ui.label("Doses from the log (still active):");
                                 if recent.is_empty() {
                                     ui.label(
                                         RichText::new(
@@ -1334,7 +1897,12 @@ impl App {
                                     if ui
                                         .checkbox(
                                             &mut checked,
-                                            format!("{}  —  {:.1} U", fmt_ts(e.ts), e.units),
+                                            format!(
+                                                "{}  —  {:.1} U  {}",
+                                                fmt_ts(e.ts),
+                                                e.units,
+                                                e.kind.label()
+                                            ),
                                         )
                                         .changed()
                                     {
@@ -1379,6 +1947,17 @@ impl App {
                                     .desired_width(60.0),
                             );
                         });
+                        ui.label("Insulin type:");
+                        ui.horizontal_wrapped(|ui| {
+                            for k in InsulinKind::ALL {
+                                ui.selectable_value(&mut self.calc_kind, k, k.label());
+                            }
+                        });
+                        ui.label(
+                            RichText::new(self.calc_kind.describe())
+                                .small()
+                                .color(Color32::GRAY),
+                        );
                         if ui.add(Self::orange_button("Add")).clicked() {
                             let units: f64 = self
                                 .units_input
@@ -1398,6 +1977,7 @@ impl App {
                                             time,
                                             units,
                                             log_id: None,
+                                            kind: self.calc_kind,
                                         });
                                         self.doses.sort_by_key(|d| d.time);
                                         self.units_input.clear();
@@ -1607,6 +2187,17 @@ impl App {
     }
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.quit = true;
+        }
+        if let Some(h) = self.tray_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(res) = self.rx.try_recv() {
@@ -1617,6 +2208,10 @@ impl eframe::App for App {
                         self.full_loaded = true;
                         self.last_full = Instant::now();
                     }
+                    if let Ok(mut g) = self.shared.lock() {
+                        g.raw = Some((f.latest.mmol, f.latest.trend, f.latest.ts_ms));
+                        g.last_update = Instant::now();
+                    }
                     self.reading = Some(f.latest);
                     self.merge_history(f.history);
                     self.fetch_error.clear();
@@ -1626,9 +2221,11 @@ impl eframe::App for App {
         }
 
         let now = Local::now();
+        let bg = bg_color(self.settings.dark);
 
-        self.doses
-            .retain(|d| ((now - d.time).num_seconds() as f64 / 60.0) < DIA_MIN);
+        self.doses.retain(|d| {
+            ((now - d.time).num_seconds() as f64 / 60.0) < d.kind.duration_min()
+        });
 
         let cutoff = now.timestamp() - CAL_MAX_AGE_SEC;
         let before = self.settings.cal.len();
@@ -1663,18 +2260,18 @@ impl eframe::App for App {
 
         if logged_in {
             egui::TopBottomPanel::bottom("nav")
-                .frame(egui::Frame::none().fill(WHITE).inner_margin(8.0))
+                .frame(egui::Frame::none().fill(bg).inner_margin(8.0))
                 .show(ctx, |ui| self.nav_ui(ui));
         }
 
         if self.screen == Screen::Main {
             egui::TopBottomPanel::bottom("chart")
-                .frame(egui::Frame::none().fill(WHITE).inner_margin(12.0))
+                .frame(egui::Frame::none().fill(bg).inner_margin(12.0))
                 .show(ctx, |ui| self.chart_ui(ui));
         }
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(WHITE).inner_margin(20.0))
+            .frame(egui::Frame::none().fill(bg).inner_margin(20.0))
             .show(ctx, |ui| match self.screen {
                 Screen::Disclaimer => self.disclaimer_ui(ui),
                 Screen::Setup => self.address_form(ui, ctx, "Nightscout", "Sign in"),
@@ -1683,6 +2280,33 @@ impl eframe::App for App {
                 Screen::Report => self.report_ui(ui),
                 Screen::Address => self.address_form(ui, ctx, "Nightscout address", "Save"),
             });
+
+        let offset = self.applied_offset();
+        if let Ok(mut g) = self.shared.lock() {
+            if g.url != self.settings.url {
+                g.url = self.settings.url.clone();
+                g.raw = None;
+            }
+            g.offset = offset;
+        }
+
+        // Theme switch in the top-right corner
+        let mut dark = self.settings.dark;
+        egui::Area::new(egui::Id::new("theme_toggle"))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-14.0, 18.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Dark").size(13.0).color(Color32::GRAY));
+                    theme_switch(ui, &mut dark);
+                });
+            });
+        if dark != self.settings.dark {
+            self.settings.dark = dark;
+            apply_theme(ctx, dark);
+            save_settings(&self.settings);
+            ctx.request_repaint();
+        }
     }
 }
 
