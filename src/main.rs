@@ -25,8 +25,6 @@ const HIGH_LIMIT: f64 = 10.0;
 const ZERO_BELOW: f64 = 7.0;
 const TARGET: f64 = 6.0;
 const FORECAST_TARGET: f64 = 8.0;
-// Basal insulin (Intermediate / Long / UltraLong) acts as a flat background level, so by default
-// it is NOT subtracted from the correction dose and NOT used in the forecast. Set to true to count it.
 const BASAL_COUNTS_IN_CALC: bool = false;
 const INPUT_WINDOW_MIN: i64 = 120;
 const ADD_DOSE_WINDOW_MIN: i64 = 12 * 60;
@@ -42,8 +40,6 @@ const HISTORY_FULL: u32 = 2016;
 const HISTORY_LIGHT: u32 = 36;
 const HISTORY_KEEP_MS: i64 = 7 * 24 * 3600 * 1000;
 const FULL_RELOAD_SECS: u64 = 1800;
-// UI font taken from C:\Windows\Fonts. "segoeui.ttf" = regular (noticeably heavier than egui's
-// default light font); use "seguisb.ttf" for semibold if you want it even bolder.
 const FONT_FILE: &str = "segoeui.ttf";
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -85,8 +81,6 @@ impl InsulinKind {
         }
     }
 
-    // Approximate time-action values in minutes (CDC, MSD Manual, Diabetes Metab J tables).
-    // Real values differ between brands and people.
     fn onset_min(self) -> f64 {
         match self {
             InsulinKind::UltraRapid => 5.0,
@@ -119,7 +113,6 @@ impl InsulinKind {
         }
     }
 
-    // Whether doses of this type are used in the correction dose and the forecast.
     fn counts(self) -> bool {
         BASAL_COUNTS_IN_CALC
             || matches!(
@@ -140,8 +133,7 @@ impl InsulinKind {
             fmt_span(self.duration_min() as i64)
         )
     }
-
-    // Share (0..1) of the insulin's total glucose-lowering effect delivered t minutes after injection.
+    
     fn effect_fraction(self, t: f64) -> f64 {
         let o = self.onset_min();
         let d = self.duration_min();
@@ -292,7 +284,6 @@ fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-// 3x5 pixel digits for the tray icon: (width in columns, rows as bit masks)
 fn tray_glyph(c: char) -> (usize, [u8; 5]) {
     match c {
         '0' => (3, [0b111, 0b101, 0b101, 0b101, 0b111]),
@@ -311,7 +302,6 @@ fn tray_glyph(c: char) -> (usize, [u8; 5]) {
     }
 }
 
-// Rounded colored square with white digits, e.g. "7.7"
 fn make_tray_icon(text: &str, bg: Color32) -> Option<Icon> {
     const S: usize = 32;
     let glyphs: Vec<(usize, [u8; 5])> = text.chars().map(tray_glyph).collect();
@@ -367,13 +357,11 @@ fn make_tray_icon(text: &str, bg: Color32) -> Option<Icon> {
     Icon::from_rgba(rgba, S as u32, S as u32).ok()
 }
 
-// State shared between the UI, the tray thread and the background poller.
-// The tray runs on its own thread, so it keeps updating even when the window is minimized
-// (egui does not call `update` for a minimized window).
+
 struct Shared {
     url: String,
-    raw: Option<(f64, &'static str, i64)>, // sensor mmol/L, trend arrow, timestamp ms
-    offset: f64,                           // applied meter calibration offset
+    raw: Option<(f64, &'static str, i64)>, 
+    offset: f64,                           
     last_update: Instant,
     quit: bool,
 }
@@ -412,7 +400,6 @@ fn tray_state(shared: &SharedRef) -> (String, Color32, String) {
     }
 }
 
-// The tray icon's hidden window lives on this thread, so its messages must be pumped here.
 fn pump_messages() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
@@ -462,8 +449,6 @@ fn spawn_tray_thread(shared: SharedRef) -> Option<std::thread::JoinHandle<()>> {
         .ok()
 }
 
-// Fetches the latest reading in the background when the UI has not refreshed it recently
-// (for example while the window is minimized).
 fn spawn_poller(shared: SharedRef) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(5));
@@ -601,7 +586,6 @@ enum Forecast {
     Never,
 }
 
-// Predicts when glucose falls below FORECAST_TARGET using only the remaining action of counted doses.
 fn forecast_below(bg: f64, isf: f64, doses: &[Dose]) -> Option<Forecast> {
     if isf <= 0.0 {
         return None;
