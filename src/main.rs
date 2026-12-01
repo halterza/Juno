@@ -25,8 +25,6 @@ const HIGH_LIMIT: f64 = 10.0;
 const ZERO_BELOW: f64 = 7.0;
 const TARGET: f64 = 6.0;
 const FORECAST_TARGET: f64 = 8.0;
-// Basal insulin (Intermediate / Long / UltraLong) acts as a flat background level, so by default
-// it is NOT subtracted from the correction dose and NOT used in the forecast. Set to true to count it.
 const BASAL_COUNTS_IN_CALC: bool = false;
 const INPUT_WINDOW_MIN: i64 = 120;
 const ADD_DOSE_WINDOW_MIN: i64 = 12 * 60;
@@ -42,17 +40,18 @@ const HISTORY_FULL: u32 = 2016;
 const HISTORY_LIGHT: u32 = 36;
 const HISTORY_KEEP_MS: i64 = 7 * 24 * 3600 * 1000;
 const FULL_RELOAD_SECS: u64 = 1800;
-// UI font taken from C:\Windows\Fonts. "segoeui.ttf" = regular (noticeably heavier than egui's
-// default light font); use "seguisb.ttf" for semibold if you want it even bolder.
 const FONT_FILE: &str = "segoeui.ttf";
 
 const VERSION: &str = "0.2";
-const CARB_G_PER_XE: f64 = 12.0; // 1 XE (bread unit) = 12 g of carbs
-const CARB_ACTIVE_MIN: f64 = 240.0; // carbs count in the calculation (and fade) over this time
+const CARB_G_PER_XE: f64 = 12.0;
+const CARB_ACTIVE_MIN: f64 = 240.0;
 const MAX_CARBS: f64 = 500.0;
-const CARB_ONSET_MIN: f64 = 15.0; // carbs start raising glucose
-const CARB_PEAK_MIN: f64 = 60.0; // strongest absorption
-const DOUBLE_DOSE_MIN: i64 = 30; // warn if another dose > 1 U was logged this close
+const CARB_ONSET_MIN: f64 = 15.0;
+const CARB_PEAK_MIN: f64 = 60.0;
+const DOUBLE_DOSE_MIN: i64 = 30;
+const TREND_WINDOW_MIN: i64 = 15;
+const TREND_HORIZON_MIN: f64 = 30.0;
+const TREND_MAX_ADJ: f64 = 1.5;
 
 #[derive(Serialize, Deserialize, Clone)]
 struct CalPair {
@@ -93,8 +92,6 @@ impl InsulinKind {
         }
     }
 
-    // Approximate time-action values in minutes (CDC, MSD Manual, Diabetes Metab J tables).
-    // Real values differ between brands and people.
     fn onset_min(self) -> f64 {
         match self {
             InsulinKind::UltraRapid => 5.0,
@@ -127,7 +124,6 @@ impl InsulinKind {
         }
     }
 
-    // Whether doses of this type are used in the correction dose and the forecast.
     fn counts(self) -> bool {
         BASAL_COUNTS_IN_CALC
             || matches!(
@@ -149,14 +145,11 @@ impl InsulinKind {
         )
     }
 
-    // Share (0..1) of the insulin's total glucose-lowering effect delivered t minutes after injection.
     fn effect_fraction(self, t: f64) -> f64 {
         effect_curve(t, self.onset_min(), self.peak_min(), self.duration_min())
     }
 }
 
-// Cumulative share (0..1) of an effect that starts at `o`, is strongest at `peak` and ends at `d`
-// (triangular activity curve; flat between `o` and `d` when there is no peak).
 fn effect_curve(t: f64, o: f64, peak: Option<f64>, d: f64) -> f64 {
     if t <= o {
         return 0.0;
@@ -178,7 +171,6 @@ fn effect_curve(t: f64, o: f64, peak: Option<f64>, d: f64) -> f64 {
     }
 }
 
-// Share (0..1) of the eaten carbs absorbed t minutes after the meal.
 fn carb_absorbed(t: f64) -> f64 {
     effect_curve(t, CARB_ONSET_MIN, Some(CARB_PEAK_MIN), CARB_ACTIVE_MIN)
 }
@@ -227,6 +219,8 @@ struct Settings {
     xe_ratio: f64,
     #[serde(default)]
     carb_log: Vec<CarbEntry>,
+    #[serde(default = "default_true")]
+    use_trend: bool,
 }
 
 fn default_true() -> bool {
@@ -245,6 +239,7 @@ impl Default for Settings {
             dark: false,
             xe_ratio: 0.0,
             carb_log: Vec::new(),
+            use_trend: true,
         }
     }
 }
@@ -322,7 +317,6 @@ fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-// 3x5 pixel digits for the tray icon: (width in columns, rows as bit masks)
 fn tray_glyph(c: char) -> (usize, [u8; 5]) {
     match c {
         '0' => (3, [0b111, 0b101, 0b101, 0b101, 0b111]),
@@ -341,7 +335,6 @@ fn tray_glyph(c: char) -> (usize, [u8; 5]) {
     }
 }
 
-// Rounded colored square with white digits, e.g. "7.7"
 fn make_tray_icon(text: &str, bg: Color32) -> Option<Icon> {
     const S: usize = 32;
     let glyphs: Vec<(usize, [u8; 5])> = text.chars().map(tray_glyph).collect();
@@ -397,13 +390,10 @@ fn make_tray_icon(text: &str, bg: Color32) -> Option<Icon> {
     Icon::from_rgba(rgba, S as u32, S as u32).ok()
 }
 
-// State shared between the UI, the tray thread and the background poller.
-// The tray runs on its own thread, so it keeps updating even when the window is minimized
-// (egui does not call `update` for a minimized window).
 struct Shared {
     url: String,
-    raw: Option<(f64, &'static str, i64)>, // sensor mmol/L, trend arrow, timestamp ms
-    offset: f64,                           // applied meter calibration offset
+    raw: Option<(f64, &'static str, i64)>,
+    offset: f64,
     last_update: Instant,
     quit: bool,
 }
@@ -442,7 +432,6 @@ fn tray_state(shared: &SharedRef) -> (String, Color32, String) {
     }
 }
 
-// The tray icon's hidden window lives on this thread, so its messages must be pumped here.
 fn pump_messages() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
@@ -492,8 +481,6 @@ fn spawn_tray_thread(shared: SharedRef) -> Option<std::thread::JoinHandle<()>> {
         .ok()
 }
 
-// Fetches the latest reading in the background when the UI has not refreshed it recently
-// (for example while the window is minimized).
 fn spawn_poller(shared: SharedRef) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(5));
@@ -631,8 +618,6 @@ enum Forecast {
     Never,
 }
 
-// Predicts when glucose falls below FORECAST_TARGET: the remaining action of counted insulin lowers
-// it, the carbs still being absorbed raise it (1 XE raises glucose by xe_ratio * isf).
 fn forecast_below(
     bg: f64,
     isf: f64,
@@ -659,7 +644,6 @@ fn forecast_below(
     if active.is_empty() {
         return Some(Forecast::NoInsulin);
     }
-    // (total glucose rise of the meal in mmol/L, minutes since the meal)
     let food: Vec<(f64, f64)> = carbs
         .iter()
         .map(|c| {
@@ -711,9 +695,6 @@ struct Carb {
     log_id: Option<u64>,
 }
 
-// Insulin needed for the carbs that are still "active". Carbs fade over CARB_ACTIVE_MIN just like
-// insulin fades over its action time, so a meal that was already covered by an injection is not
-// suggested again, and carbs that were already absorbed are visible in the glucose value itself.
 fn carb_insulin(carbs: &[Carb], xe_ratio: f64) -> f64 {
     let now = Local::now();
     carbs
@@ -726,8 +707,8 @@ fn carb_insulin(carbs: &[Carb], xe_ratio: f64) -> f64 {
         .sum()
 }
 
-fn calculate(bg: f64, isf: f64, iob: f64, carb_dose: f64) -> CalcResult {
-    let low = bg < LOW_LIMIT;
+fn calculate(bg: f64, calc_bg: f64, isf: f64, iob: f64, carb_dose: f64) -> CalcResult {
+    let low = bg < LOW_LIMIT || calc_bg < LOW_LIMIT;
     if isf <= 0.0 {
         return CalcResult {
             correction: 0.0,
@@ -737,8 +718,8 @@ fn calculate(bg: f64, isf: f64, iob: f64, carb_dose: f64) -> CalcResult {
             low,
         };
     }
-    let correction = if bg >= ZERO_BELOW {
-        (bg - TARGET) / isf
+    let correction = if calc_bg >= ZERO_BELOW {
+        (calc_bg - TARGET) / isf
     } else {
         0.0
     };
@@ -774,7 +755,6 @@ fn parse_grams(text: &str) -> Result<f64, String> {
     Ok(grams)
 }
 
-// An insulin / carbs entry waiting for the user's confirmation.
 enum Pending {
     InsulinLog {
         units: f64,
@@ -1223,10 +1203,69 @@ impl App {
         self.reading.as_ref().map(|r| self.corrected(r.mmol))
     }
 
+    fn trend_rate(&self) -> Option<(f64, &'static str)> {
+        let r = self.reading.as_ref()?;
+        let age_min = (Local::now().timestamp_millis() - r.ts_ms) / 60_000;
+        if age_min > 15 {
+            return None;
+        }
+        let pts: Vec<(f64, f64)> = self
+            .history
+            .iter()
+            .filter(|(ts, _)| *ts <= r.ts_ms && r.ts_ms - *ts <= TREND_WINDOW_MIN * 60_000)
+            .map(|&(ts, v)| ((ts - r.ts_ms) as f64 / 60_000.0, v))
+            .collect();
+        if pts.len() >= 3 {
+            let oldest = pts.iter().map(|p| p.0).fold(0.0, f64::min);
+            if -oldest >= 8.0 {
+                let n = pts.len() as f64;
+                let sx: f64 = pts.iter().map(|p| p.0).sum();
+                let sy: f64 = pts.iter().map(|p| p.1).sum();
+                let sxx: f64 = pts.iter().map(|p| p.0 * p.0).sum();
+                let sxy: f64 = pts.iter().map(|p| p.0 * p.1).sum();
+                let den = n * sxx - sx * sx;
+                if den.abs() > 1e-9 {
+                    return Some(((n * sxy - sx * sy) / den, "history"));
+                }
+            }
+        }
+        let per5 = match r.trend {
+            "↑↑" => 0.2,
+            "↑" => 0.15,
+            "↗" => 0.1,
+            "→" => 0.0,
+            "↘" => -0.1,
+            "↓" => -0.15,
+            "↓↓" => -0.2,
+            _ => return None,
+        };
+        Some((per5 / 5.0, "arrow"))
+    }
+
+    fn trend_delta(&self) -> Option<(f64, &'static str)> {
+        if !self.settings.use_trend {
+            return None;
+        }
+        let (rate, src) = self.trend_rate()?;
+        let mut d = (rate * TREND_HORIZON_MIN).clamp(-TREND_MAX_ADJ, TREND_MAX_ADJ);
+        if d > 0.0 && !self.carbs.is_empty() {
+            d = 0.0;
+        }
+        Some((d, src))
+    }
+
+    fn calc_bg(&self) -> Option<f64> {
+        let bg = self.current_bg()?;
+        let d = self.trend_delta().map_or(0.0, |t| t.0);
+        Some((bg + d).max(0.0))
+    }
+
     fn current_calc(&self) -> Option<CalcResult> {
         let bg = self.current_bg()?;
+        let adj = self.calc_bg()?;
         Some(calculate(
             bg,
+            adj,
             self.settings.isf,
             active_iob(&self.doses),
             carb_insulin(&self.carbs, self.settings.xe_ratio),
@@ -1278,7 +1317,6 @@ impl App {
         self.show_picker = false;
     }
 
-    // Largest bolus dose (> 1 U) logged within DOUBLE_DOSE_MIN minutes of `around`.
     fn recent_bolus(
         &self,
         around: DateTime<Local>,
@@ -1789,6 +1827,21 @@ impl App {
             }
         }
 
+        if let Some((d, src)) = self.trend_delta() {
+            if d.abs() >= 0.05 {
+                ui.label(
+                    RichText::new(format!(
+                        "Trend: {:+.1} mmol/L in {} min ({}) — used in the calculation",
+                        d,
+                        TREND_HORIZON_MIN as i64,
+                        src
+                    ))
+                    .small()
+                    .color(Color32::GRAY),
+                );
+            }
+        }
+
         if !self.fetch_error.is_empty() {
             ui.colored_label(Color32::RED, &self.fetch_error);
         }
@@ -1828,7 +1881,7 @@ impl App {
             if c.low {
                 ui.colored_label(
                     Color32::RED,
-                    "Glucose is low — do not inject; treat the low first.",
+                    "Glucose is low or falling toward low — do not inject; treat the low first.",
                 );
             }
             ui.add_space(10.0);
@@ -2508,9 +2561,13 @@ impl App {
         let mut do_cancel = false;
 
         let bg = self.current_bg();
+        let adj = self.calc_bg();
+        let trend_info = self.trend_delta();
         let isf = self.settings.isf;
         let ready = self.current_calc();
-        let raw = bg.map(|b| calculate(b, isf, 0.0, 0.0));
+        let raw = bg
+            .zip(adj)
+            .map(|(b, a)| calculate(b, a, isf, 0.0, 0.0));
 
         let recent: Vec<InsulinEntry> = {
             let now = Local::now().timestamp();
@@ -2559,6 +2616,16 @@ impl App {
                     165.0,
                 );
                 ui.add_space(8.0);
+                if ui
+                    .checkbox(
+                        &mut self.settings.use_trend,
+                        "Account for glucose trend (30 min)",
+                    )
+                    .changed()
+                {
+                    save_settings(&self.settings);
+                }
+                ui.add_space(4.0);
 
                 match self.calc_tab {
                     CalcTab::Raw => {
@@ -2577,6 +2644,21 @@ impl App {
                                      Correction needed: {:.2} U",
                                     b, TARGET, c.correction
                                 ));
+                                if let Some((d, src)) = trend_info {
+                                    if d.abs() >= 0.05 {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Trend-adjusted glucose: {:.1} mmol/L ({:+.1} in {} min, {})",
+                                                b + d,
+                                                d,
+                                                TREND_HORIZON_MIN as i64,
+                                                src
+                                            ))
+                                            .small()
+                                            .color(Color32::GRAY),
+                                        );
+                                    }
+                                }
                                 ui.add_space(4.0);
                                 ui.label(
                                     RichText::new(format!("Raw value: {:.1} U", c.dose))
@@ -2849,6 +2931,20 @@ impl App {
                         ui.add_space(8.0);
                         ui.separator();
                         if let Some(c) = &ready {
+                            if let Some((d, src)) = trend_info {
+                                if d.abs() >= 0.05 {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Glucose for the calculation includes a trend of {:+.1} mmol/L in {} min ({})",
+                                            d,
+                                            TREND_HORIZON_MIN as i64,
+                                            src
+                                        ))
+                                        .small()
+                                        .color(Color32::GRAY),
+                                    );
+                                }
+                            }
                             ui.label(format!(
                                 "Correction for glucose: {:.2} U\nCarbs ({:.0} g ≈ {:.1} XE): {:.2} U\nActive insulin: ≈{:.2} U",
                                 c.correction,
@@ -2860,7 +2956,7 @@ impl App {
                             if c.low {
                                 ui.colored_label(
                                     Color32::RED,
-                                    "Glucose is low — do not inject; treat the low first.",
+                                    "Glucose is low or falling toward low — do not inject; treat the low first.",
                                 );
                             }
                             ui.add_space(4.0);
@@ -3128,7 +3224,6 @@ impl eframe::App for App {
             Screen::Main | Screen::AddDose | Screen::Report | Screen::Address
         );
 
-        // Hotkeys: Ctrl+R refresh, Ctrl+N insulin dose, Ctrl+M carbs dose
         if logged_in && self.pending.is_none() {
             let (hk_r, hk_n, hk_m) = ctx.input_mut(|i| {
                 (
@@ -3206,7 +3301,6 @@ impl eframe::App for App {
             g.offset = offset;
         }
 
-        // Theme switch in the top-right corner
         let mut dark = self.settings.dark;
         egui::Area::new(egui::Id::new("theme_toggle"))
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-14.0, 18.0))
